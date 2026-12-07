@@ -52,7 +52,17 @@ public enum ErrorCode {
 	DEMOGRAPHIC_MODIFY_NOT_ALLOWED("MVS_ERR_306","%s not allowed to modify details" ),
 	PACKET_MANAGER_FETCH_FAILED("MVS-044", "Failed to fetch details from Packet Manager"),
 	PACKET_INFO_NOT_FOUND("MVS-045", "Packet Info not found from Packet Manager"),
-	USER_NOT_AUTHORIZED("MVS-ERR-305","User unauthorized to take the action");
+	USER_NOT_AUTHORIZED("MVS-ERR-305","User unauthorized to take the action"),
+	MISSING_INPUT_PARAMETER("MVS-046", "Missing input parameter: %s"),
+	APPLICATION_ALREADY_PROCESSED("MVS-047", "Reassignment failed. The application has already been processed."),
+	APPLICATION_NOT_ASSIGNED("MVS-048", "Reassignment failed. Application %s is not assigned to any officer"),
+	INVALID_OFFICER_ROLE("MVS-049", "Reassignment failed. Officer role %s is not available"),
+	OFFICER_NOT_FOUND_FOR_ROLE("MVS-050", "Reassignment failed. The selected officer's account is inactive."),
+	APPLICATION_ALREADY_ASSIGNED_TO_OFFICER("MVS-051", "Application %s is already assigned to officer %s with role %s"),
+	OFFICER_ROLE_MISMATCH("MVS-052", "Reassignment failed. Please select an officer with the same role as the currently assigned officer."),
+	REASSIGNMENT_NOT_ALLOWED_FOR_ROLE("MVS-053", "Reassignment is not allowed for role %s"),
+	REASSIGN_APPLICATION_NOT_FOUND("MVS-054", "Reassignment failed. Application was not found in MVS."),
+	REASSIGNMENT_UNEXPECTED_ERROR("MVS-055", "Reassignment failed due to an unexpected error. Please try after sometime.");
 	/**
 	 * The error code.
 	 */

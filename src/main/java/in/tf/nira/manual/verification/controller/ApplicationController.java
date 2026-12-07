@@ -7,6 +7,8 @@ import javax.validation.Valid;
 
 import in.tf.nira.manual.verification.config.Config;
 import in.tf.nira.manual.verification.dto.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
@@ -24,6 +26,8 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 @RestController
 @RequestMapping("/applications")
 public class ApplicationController {
+
+    private static final Logger logger = LoggerFactory.getLogger(ApplicationController.class);
 
     @Autowired
     ApplicationService applicationService;
@@ -401,6 +405,29 @@ public class ApplicationController {
 		} catch (Exception exc) {
 			throw new RequestException(ErrorCode.UNKNOWN_ERROR.getErrorCode(),
 					String.format(exc.getMessage(), exc.getLocalizedMessage()));
+		}
+		return responseWrapper;
+	}
+
+	@PostMapping("/reassign-officer")
+	@ApiResponses(value = { @ApiResponse(responseCode = "200", description = "OK"),
+			@ApiResponse(responseCode = "201", description = "Created", content = @Content(schema = @Schema(hidden = true))),
+			@ApiResponse(responseCode = "401", description = "Unauthorized", content = @Content(schema = @Schema(hidden = true))),
+			@ApiResponse(responseCode = "403", description = "Forbidden", content = @Content(schema = @Schema(hidden = true))),
+			@ApiResponse(responseCode = "404", description = "Not Found", content = @Content(schema = @Schema(hidden = true))) })
+	public ResponseWrapper<OfficerReassignmentResponseDTO> reassignOfficer (@Valid @RequestBody RequestWrapper<OfficerReassignmentRequestDTO> request) {
+		ResponseWrapper<OfficerReassignmentResponseDTO> responseWrapper = new ResponseWrapper<>();
+		responseWrapper.setId(CommonConstants.REASSIGN_OFFICER_ID);
+		responseWrapper.setVersion(CommonConstants.VERSION);
+		try {
+			responseWrapper.setResponse(applicationService.reassignOfficer(request.getRequest()));
+		} catch (RequestException e) {
+			throw e;
+		} catch (Exception exc) {
+			// the caller gets a fixed message, so keep the real cause in the log
+			logger.error("Unexpected error while reassigning officer", exc);
+			throw new RequestException(ErrorCode.REASSIGNMENT_UNEXPECTED_ERROR.getErrorCode(),
+					ErrorCode.REASSIGNMENT_UNEXPECTED_ERROR.getErrorMessage());
 		}
 		return responseWrapper;
 	}
