@@ -26,4 +26,5 @@ public interface ApplicationService {
 	StatusResponseDTO updateDemographics(String applicationId, Map<String,Object> modifiedDetailsDTO);
 	PacketInfoResponseDTO getPacketInfo(String applicationId);
 	DocumentResponseDTO fetchDocumentsForPacket(String packetId);
+	OfficerReassignmentResponseDTO reassignOfficer(OfficerReassignmentRequestDTO request);
 }
