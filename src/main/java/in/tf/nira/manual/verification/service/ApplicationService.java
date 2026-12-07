@@ -21,4 +21,5 @@ public interface ApplicationService {
 	List<DistrictOfficeResponseDTO> getDistrictOfficeByNames (List<String> names);
 	DemographicDetailsDTO.Identity fetchMatchedRegIdDemographics(String registartionId);
 	String getAssignedOfficerById(String applications);
+	OfficerReassignmentResponseDTO reassignOfficer(OfficerReassignmentRequestDTO request);
 }
