@@ -9,8 +9,10 @@ import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.lang.reflect.Field;
 import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -18,6 +20,7 @@ import java.time.LocalDate;
 import javax.annotation.PostConstruct;
 import javax.imageio.ImageIO;
 import in.tf.nira.manual.verification.dto.*;
+import in.tf.nira.manual.verification.helper.IDSchemaValidator;
 import org.apache.commons.io.IOUtils;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -39,6 +42,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
@@ -48,18 +52,24 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+
+import in.tf.nira.manual.verification.config.ServiceProperties;
 import in.tf.nira.manual.verification.constant.CommonConstants;
 import in.tf.nira.manual.verification.constant.ErrorCode;
 import in.tf.nira.manual.verification.constant.StageCode;
 import in.tf.nira.manual.verification.dto.DemographicDetailsDTO.Document;
+import in.tf.nira.manual.verification.dto.DemographicDetailsDTO.LanguageValue;
 import in.tf.nira.manual.verification.dto.DemographicDetailsDTO.ProofDocument;
+import in.tf.nira.manual.verification.entity.DistrictOffice;
 import in.tf.nira.manual.verification.entity.MVSApplication;
 import in.tf.nira.manual.verification.entity.MVSApplicationHistory;
 import in.tf.nira.manual.verification.entity.OfficerAssignment;
 import in.tf.nira.manual.verification.exception.ApiNotAccessibleException;
+import in.tf.nira.manual.verification.exception.ApplicationNotFoundException;
 import in.tf.nira.manual.verification.exception.RequestException;
 import in.tf.nira.manual.verification.helper.SearchHelper;
 import in.tf.nira.manual.verification.listener.Listener;
+import in.tf.nira.manual.verification.repository.DistrictOfficeRepository;
 import in.tf.nira.manual.verification.repository.MVSApplicationHistoryRepo;
 import in.tf.nira.manual.verification.repository.MVSApplicationRepo;
 import in.tf.nira.manual.verification.repository.OfficerAssignmentRepo;
@@ -76,6 +86,8 @@ import io.mosip.kernel.core.http.ResponseWrapper;
 import io.mosip.kernel.core.util.CryptoUtil;
 import io.mosip.kernel.core.util.DateUtils;
 import io.mosip.kernel.core.util.JsonUtils;
+import java.io.File;
+import org.everit.json.schema.ValidationException;
 
 @Service
 public class ApplicationServiceImpl implements ApplicationService {
@@ -106,6 +118,9 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 	@Value("${manual.verification.officerAssignment.updateDOBServiceType}")
 	private String updateDOBServiceType;
+	
+	@Value("${manual.verification.officerAssignment.userServiceTypeForLegalOfficer.alienCOP}")
+	private String alienCOPUserServiceType;
 
 	@Value("${manual.verification.data.share.encryption:false}")
 	private boolean encryption;
@@ -124,6 +139,9 @@ public class ApplicationServiceImpl implements ApplicationService {
 	
 	@Value("${manual.verification.document.upload.process}")
 	private String documentUploadProcess;
+
+	@Value("${manual.verification.demographic.modify.process}")
+	private String demographicModificationProcess;
 	
 	@Value("${manual.verification.default.source:REGISTRATION_CLIENT}")
 	private String defaultSource;
@@ -131,8 +149,17 @@ public class ApplicationServiceImpl implements ApplicationService {
 	@Value("${manual.verification.email.template.code}")
 	private String emailTemplateTypeCode;
 	
+	@Value("${manual.verification.email.template.code.legalofficer.ed}")
+	private String legalOfficerAndEdEmailTemplateTypeCode;
+	
+	@Value("${manual.verification.subject.template.type.code}")
+	private String subjectTemplateTypeCode;
+	
 	@Value("${manual.verification.sms.template.code}")
 	private String smsTemplateTypeCode;
+	
+	@Value("${manual.verification.sms.template.code.legalofficer.ed}")
+	private String legalOfficerAndEdSmsTemplateTypeCode;
 	
 	@Value("${manual.verification.interview.valid.days}")
 	private int interviewValidDays;
@@ -148,7 +175,16 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 	@Value("${manual-verification.new.officer.email.template.code}")
 	private String newOfficerEmailTemplateTypeCode;
+
+	@Value("#{${manual.verification.tagging.agegroup.ranges}}")
+	private Map<String, String> ageGroupRanges;
 	
+	@Value("${keycloak.users.fetch.max.size}")
+	private int usersFetchMaxSize;
+	
+	@Value("${manual.verification.packet.manager.info.url}")
+	private String packetManagerInfoUrl;
+
 	private Map<String, List<OfficerDetailDTO>> officerDetailMap = new HashMap<>();
 	
 	private Map<String, String> schemajsonValue = null;
@@ -206,6 +242,15 @@ public class ApplicationServiceImpl implements ApplicationService {
 	@Autowired
 	private CountryRegionMapping countryRegionMapping;
 	
+	@Autowired
+	private DistrictOfficeRepository districtOfficeRepository;
+	
+	@Autowired
+	private ServiceProperties serviceProperties;
+	
+	@Value("${manual.verification.document.attributes}")
+	private String documentAttributes;
+	
 	@PostConstruct
     public void runAtStartup() {
         fetchUsers();
@@ -219,6 +264,8 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 		if (verifyRequest.getService().equals(CommonConstants.UPDATE)) {
 			officerRole = getOfficerRoleBasedOnUpdateService(verifyRequest);
+		} else if (verifyRequest.getServiceType().contains(CommonConstants.ALIEN)) {
+			officerRole = CommonConstants.MVS_SUPERVISOR_ROLE;
 		} else {
 			officerRole = CommonConstants.MVS_OFFICER_ROLE;
 		}
@@ -227,31 +274,43 @@ public class ApplicationServiceImpl implements ApplicationService {
 		if(officerAssignment == null) {
 			officerAssignment = new OfficerAssignment();
 		}
-		OfficerDetailDTO selectedOfficer = fetchOfficerForAssignment(officerRole, officerAssignment, null, null);
-		
+		OfficerDetailDTO selectedOfficer = fetchOfficerForAssignment(officerRole, officerAssignment, null, null, null);
+
 		if(selectedOfficer != null) {
 			logger.info("Assigning application to officer: " + selectedOfficer.getUserId());
-			MVSApplication mVSApplication = new MVSApplication();
-			mVSApplication.setRegId(verifyRequest.getRegId());
-			mVSApplication.setService(env.getProperty(verifyRequest.getService().replaceAll(" ", "_")));
-			mVSApplication.setServiceType(env.getProperty(verifyRequest.getServiceType().replaceAll(" ", "_")));
-			mVSApplication.setReferenceURL(verifyRequest.getReferenceURL());
-			mVSApplication.setSource(verifyRequest.getSource() != null ? verifyRequest.getSource() : defaultSource);
-			mVSApplication.setRefId(verifyRequest.getRefId());
-			mVSApplication.setSchemaVersion(verifyRequest.getSchemaVersion());
-			mVSApplication.setFoundLink(verifyRequest.getFoundLink());
-			mVSApplication.setAgeGroup(verifyRequest.getAgeGroup());;
-			mVSApplication.setResDistrict(verifyRequest.getApplicantPlaceOfResidenceDistrict());
-			mVSApplication.setAssignedOfficerId(selectedOfficer.getUserId());
-			mVSApplication.setAssignedOfficerName(selectedOfficer.getUserName());
-			mVSApplication.setAssignedOfficerRole(selectedOfficer.getUserRole());
-			mVSApplication.setStage(StageCode.ASSIGNED_TO_OFFICER.getStage());
-			mVSApplication.setCreatedBy(SYSTEM);
-			mVSApplication.setCrDTimes(LocalDateTime.now());
-			mVSApplication.setStatusComment(verifyRequest.getStatusComment());
-			
+			MVSApplication mVSApplication;
+			Optional<MVSApplication> existingMVSApplication = mVSApplicationRepo.findById(verifyRequest.getRegId());
+			if (existingMVSApplication.isPresent()) {
+				logger.info("Registration Id: {} ,already exist in the mvs application table",verifyRequest.getRegId());
+				logger.info("Updating the existing application details");
+
+				mVSApplication = existingMVSApplication.get();
+				logger.info("Fetched Application details: {}",mVSApplication);
+
+				mVSApplication.setStatusComment(verifyRequest.getStatusComment());
+				mVSApplication.setAssignedOfficerId(selectedOfficer.getUserId());
+				mVSApplication.setAssignedOfficerName(selectedOfficer.getUserName());
+				mVSApplication.setAssignedOfficerRole(selectedOfficer.getUserRole());
+				mVSApplication.setStage(StageCode.ASSIGNED_TO_OFFICER.getStage());
+				mVSApplication.setCrDTimes(LocalDateTime.now());
+				mVSApplication.setAssignedDate(LocalDateTime.now());
+
+				if ((mVSApplication.getSurname() == null || mVSApplication.getSurname().isBlank()) ||
+												(mVSApplication.getGivenName() == null || mVSApplication.getGivenName().isBlank()) ||
+												(mVSApplication.getApplicantPlaceOfEnrolmentDistrict() == null || mVSApplication.getApplicantPlaceOfEnrolmentDistrict().isBlank()) ||
+												(mVSApplication.getDateOfBirth() == null)
+				) {
+					populateDemographicsIfMissing(mVSApplication, verifyRequest);
+				}
+
+				logger.info("After updating the application: {}", mVSApplication);
+			} else {
+				logger.info("Registration Id: {} , doesnot exist in the mvs application table", verifyRequest.getRegId());
+
+				mVSApplication = createNewApplication(verifyRequest, selectedOfficer);
+			}
 			mVSApplicationRepo.save(mVSApplication);
-			
+
 			if(officerAssignment.getCrDTimes() == null) {
 				officerAssignment.setCreatedBy(SYSTEM);
 				officerAssignment.setCrDTimes(LocalDateTime.now());
@@ -261,7 +320,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 				officerAssignment.setUpdatedTimes(LocalDateTime.now());
 			}
 			officerAssignmentRepo.save(officerAssignment);
-			
+
 			logger.info("Application assigned to officer: " + selectedOfficer.getUserId());
 		}
 
@@ -269,6 +328,157 @@ public class ApplicationServiceImpl implements ApplicationService {
 		response.setStatus("Success");
 		return response;
 	}
+
+	public MVSApplication createNewApplication(CreateAppRequestDTO verifyRequest, OfficerDetailDTO selectedOfficer) {
+		logger.info("Creating new application in the mvs application table");
+		MVSApplication mVSApplication = new MVSApplication();
+		mVSApplication.setRegId(verifyRequest.getRegId());
+		mVSApplication.setService(serviceProperties.toDisplay(verifyRequest.getService()));
+		mVSApplication.setServiceType(env.getProperty(verifyRequest.getServiceType().replaceAll(" ", "_")));
+		mVSApplication.setReferenceURL(verifyRequest.getReferenceURL());
+		mVSApplication.setSource(verifyRequest.getSource() != null ? verifyRequest.getSource() : defaultSource);
+		mVSApplication.setRefId(verifyRequest.getRefId());
+		mVSApplication.setSchemaVersion(verifyRequest.getSchemaVersion());
+		mVSApplication.setFoundLink(verifyRequest.getFoundLink());
+		mVSApplication.setAgeGroup(verifyRequest.getAgeGroup());
+		mVSApplication.setResDistrict(verifyRequest.getApplicantPlaceOfResidenceDistrict());
+		mVSApplication.setAssignedOfficerId(selectedOfficer.getUserId());
+		mVSApplication.setAssignedOfficerName(selectedOfficer.getUserName());
+		mVSApplication.setAssignedOfficerRole(selectedOfficer.getUserRole());
+		mVSApplication.setStage(StageCode.ASSIGNED_TO_OFFICER.getStage());
+		mVSApplication.setCreatedBy(SYSTEM);
+		mVSApplication.setCrDTimes(LocalDateTime.now());
+		mVSApplication.setStatusComment(verifyRequest.getStatusComment());
+		
+		//set assignedDate
+		mVSApplication.setAssignedDate(LocalDateTime.now());
+		
+		//for testing harcoding the matched reg_ids
+//		List<String> regIds =Arrays.asList("10115100090004520250805124912" , "10115100070001320250723092851" , "10115100020017720250708085531");
+//		mVSApplication.setMatchedRegIds(regIds);
+		
+		mVSApplication.setMatchedRegIds(verifyRequest.getMatchedRegIds());
+		logger.info("Received matched reg ids : {}",verifyRequest.getMatchedRegIds());
+		
+		mVSApplication.setSurname(verifyRequest.getSurname());
+		mVSApplication.setGivenName(verifyRequest.getGivenName());
+		
+		//getting the dob as string then parsing it into Local Date.
+		
+		String dobStr = verifyRequest.getDateOfBirth();
+		LocalDateTime dob =null;
+		if(dobStr != null && !dobStr.trim().isEmpty()) {
+			try {
+				DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+				LocalDate date = LocalDate.parse(dobStr, formatter);
+				dob = date.atStartOfDay();
+			} catch (DateTimeParseException ex) {
+				logger.error("Invalid date format for date of birth: {}", dobStr);
+				logger.error("Exception parsing the date of birth, dob will be set to null");
+			} catch (Exception ex) {
+				logger.error("Error parsing the date of birth: "+ex.getMessage());
+			}
+		}
+		mVSApplication.setDateOfBirth(dob);
+		mVSApplication.setApplicantPlaceOfEnrolmentDistrict(verifyRequest.getApplicantPlaceOfEnrolmentDistrict());;
+
+		if ((mVSApplication.getSurname() == null || mVSApplication.getSurname().isBlank()) ||
+				(mVSApplication.getGivenName() == null || mVSApplication.getGivenName().isBlank()) ||
+				(mVSApplication.getApplicantPlaceOfEnrolmentDistrict() == null || mVSApplication.getApplicantPlaceOfEnrolmentDistrict().isBlank()) ||
+				(mVSApplication.getDateOfBirth() == null)) {
+			populateDemographicsIfMissing(mVSApplication, verifyRequest);
+		}
+		logger.info("New application created with following details: {}", mVSApplication);
+		
+		return mVSApplication;
+	}
+
+	/**
+	 * Fetches and populates demographic details for an application from an external source.
+	 * This method assumes the decision to call it has already been made.
+	 *
+	 * @param mvsApplication The application object to be updated. This object is modified directly.
+	 * @param verifyRequest The original request DTO containing the reference URL.
+	 */
+	private void populateDemographicsIfMissing(MVSApplication mvsApplication, CreateAppRequestDTO verifyRequest) {
+		try {
+			ResponseEntity<String> responseEntity =
+					restTemplate.exchange(verifyRequest.getReferenceURL(), HttpMethod.GET, null, String.class);
+			String response = responseEntity.getBody();
+
+			DataShareResponseDto dataShareResponse = objectMapper.readValue(response, DataShareResponseDto.class);
+
+			if (dataShareResponse != null && dataShareResponse.getIdentity() != null) {
+				Map<String, String> demographicsMap = dataShareResponse.getIdentity();
+				String nin = demographicsMap.get(CommonConstants.NIN);
+
+				if (nin != null && !nin.isBlank()) {
+					try {
+						logger.info("Fetching demographic details from ID repository for NIN...");
+						DemographicDetailsDTO previousDemographics = getDemographicDetails(nin);
+
+						if (previousDemographics != null && previousDemographics.getIdentity() != null) {
+
+							List<DemographicDetailsDTO.LanguageValue> givenNameList =
+									previousDemographics.getIdentity().getGivenName();
+							if (givenNameList != null && !givenNameList.isEmpty()) {
+								mvsApplication.setGivenName(givenNameList.get(0).getValue());
+							}
+
+							List<DemographicDetailsDTO.LanguageValue> surnameList =
+									previousDemographics.getIdentity().getSurname();
+							if (surnameList != null && !surnameList.isEmpty()) {
+								mvsApplication.setSurname(surnameList.get(0).getValue());
+							}
+
+							String dateOfBirthStr = previousDemographics.getIdentity().getDateOfBirth();
+							if (dateOfBirthStr != null) {
+								try {
+									DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+									LocalDate localDate = LocalDate.parse(dateOfBirthStr, formatter);
+									logger.info("Local date : {}", localDate);
+									mvsApplication.setDateOfBirth(localDate.atStartOfDay());
+								} catch (DateTimeParseException e) {
+									logger.error("Invalid date format from ID repository: {}", dateOfBirthStr);
+								}
+							}
+
+							String enrolmentDistrictList=demographicsMap.get(CommonConstants.APPLICANT_PLACE_OF_ENROLMENT_DISTRICT);
+
+							if (enrolmentDistrictList != null) {
+								ObjectMapper mapper = new ObjectMapper();
+								List<Map<String, String>> list = mapper.readValue(
+										enrolmentDistrictList, new TypeReference<List<Map<String, String>>>() {}
+								);
+
+								String value = list.get(0).get("value");
+								mvsApplication.setApplicantPlaceOfEnrolmentDistrict(value);
+							}else
+							{
+								List<DemographicDetailsDTO.LanguageValue> previousEnrolmentDistrictList = previousDemographics.getIdentity().getApplicantPlaceOfEnrolmentDistrict();
+								mvsApplication.setApplicantPlaceOfEnrolmentDistrict(previousEnrolmentDistrictList.get(0).getValue());
+							}
+						}
+					} catch (Exception e) {
+						logger.error("Failed to fetch details from ID repository. Proceeding with existing data. Error: {}",
+								e.getMessage());
+					}
+				}
+			}
+		} catch (RestClientException e) {
+			logger.error("Network error fetching from data share URL [{}]. Error: {}",
+					verifyRequest.getReferenceURL(), e.getMessage());
+		} catch (JsonProcessingException e) {
+			logger.error("Failed to parse JSON response from data share URL [{}]. Error: {}",
+					verifyRequest.getReferenceURL(), e.getMessage());
+		} catch (Exception e) {
+			logger.error("An unexpected error occurred while processing application RegId [{}]. Error: {}",
+					verifyRequest.getRegId(), e.getMessage(), e);
+		}
+	}
+
+
+
 
 	@Override
 	public String getOfficerRoleBasedOnUpdateService(CreateAppRequestDTO verifyRequest) {
@@ -304,19 +514,23 @@ public class ApplicationServiceImpl implements ApplicationService {
 					LocalDate currentDate = LocalDate.parse(currentDOB, formatter);
 					LocalDate previousDate = LocalDate.parse(previousDOB, formatter);
 
-					long daysDifference = Math.abs(ChronoUnit.DAYS.between(previousDate, currentDate));
+					long yearsDifference = Math.abs(ChronoUnit.YEARS.between(previousDate, currentDate));
+					if(yearsDifference > 4) return CommonConstants.MVS_LEGAL_OFFICER_ROLE;
 
-					if (daysDifference > (4 * 365)) return CommonConstants.MVS_LEGAL_OFFICER_ROLE;
 				}
 			}
 
 			// check for serviceTypesForLegalOfficer
-			for (String serviceType: serviceTypesForLegalOfficer) {
+			for (String serviceType : serviceTypesForLegalOfficer) {
 				if (demographics.get(serviceType) != null && demographics.get(serviceType).equals("Y")) {
 					return CommonConstants.MVS_LEGAL_OFFICER_ROLE;
 				}
 			}
-
+			
+			if(verifyRequest.getServiceType().equals(alienCOPUserServiceType)) {
+				return CommonConstants.MVS_LEGAL_OFFICER_ROLE;
+			}
+			
 			return CommonConstants.MVS_OFFICER_ROLE;
 
 		} catch (HttpClientErrorException ex) {
@@ -377,6 +591,9 @@ public class ApplicationServiceImpl implements ApplicationService {
 		response.setCrDTimes(application.getCrDTimes());
 		response.setRejectionCategory(application.getRejectionCategory());
 		response.setRejectionComment(application.getComments());
+		response.setLastAssignedOfficerRole(application.getAssignedOfficerRole());
+		response.setLastAssignedOfficerId(application.getAssignedOfficerId());
+		response.setLastUpdatedTimes(application.getUpdatedTimes());
 		response.setStatusComment(application.getStatusComment());
 		response.setFoundLink(application.getFoundLink());
 		response.setAgeGroup(application.getAgeGroup());
@@ -388,6 +605,9 @@ public class ApplicationServiceImpl implements ApplicationService {
 				} else if (CommonConstants.MVS_SUPERVISOR_ROLE.equals(esc.getLevel())) {
 					response.setSupervisorEscDetails(esc);
 				} else if (CommonConstants.MVS_LEGAL_OFFICER_ROLE.equals(esc.getLevel())) {
+					response.setLegalEscDetails(esc);
+				}
+				else if (CommonConstants.MVS_MANAGER.equals((esc.getLevel()))){
 					response.setLegalEscDetails(esc);
 				}
 			});
@@ -406,6 +626,27 @@ public class ApplicationServiceImpl implements ApplicationService {
 	    List<UserApplicationsResponse> applicationsResponse = page.getContent() != null
 	            ? buildUserApplicationsResponse(page.getContent())
 	            : new ArrayList<>();
+		Map<String, String> excludeMap = new HashMap<>();
+		excludeMap.put("New registrations", "Alien New Registration");
+		excludeMap.put("Renewal of card", "Renewal of Alien");
+		excludeMap.put("Replacement of card", "Replacement of Alien");
+
+		String selectedService = dto.getFilters() != null
+				? dto.getFilters().stream()
+				.filter(f -> "service".equalsIgnoreCase(f.getColumnName()))
+				.map(f -> f.getValue())
+				.findFirst()
+				.orElse(null)
+				: null;
+		
+		if (selectedService != null && excludeMap.containsKey(selectedService)) {
+			String excludeServiceType = excludeMap.get(selectedService);
+			applicationsResponse =
+					applicationsResponse.stream()
+							.filter(app -> app.getServiceType() == null ||
+									!app.getServiceType().equalsIgnoreCase(excludeServiceType))
+							.collect(Collectors.toList());
+		}
 
 	    logger.info("Sorting and pagination for searched records");
 	    return pageUtils.sortPage(applicationsResponse, dto.getSort(), dto.getPagination(), page.getTotalElements());
@@ -416,6 +657,20 @@ public class ApplicationServiceImpl implements ApplicationService {
 		logger.info("Fetching application for ID: {}", applicationId);
         
         MVSApplication application = getApplicationById(applicationId);
+        
+        String loggedInUserId = UserDetailUtil.getLoggedInUserId();		
+		String assignedOfficerId = application.getAssignedOfficerId();
+		boolean isAssignedOfficer = loggedInUserId != null && loggedInUserId.equals(assignedOfficerId);
+		
+		logger.info("Authenticated user ID='{}', assigned officer ID='{}', is assigned officer='{}'",
+				loggedInUserId, assignedOfficerId, isAssignedOfficer);
+        
+		if(!isAssignedOfficer) {
+			logger.error("User {} is not authorized to act on application Id {})",
+					loggedInUserId, applicationId);
+			throw new RequestException(ErrorCode.USER_NOT_AUTHORIZED.getErrorCode(),
+					ErrorCode.USER_NOT_AUTHORIZED.getErrorMessage());
+		}
 		
 	    return getApplicationDetails(application, true, true);
 	}
@@ -425,6 +680,20 @@ public class ApplicationServiceImpl implements ApplicationService {
 		logger.info("Updating application status for ID: {}", applicationId);
 		
 		MVSApplication application = getApplicationById(applicationId);
+		
+		String loggedInUserId = UserDetailUtil.getLoggedInUserId();		
+		String assignedOfficerId = application.getAssignedOfficerId();
+		boolean isAssignedOfficer = loggedInUserId != null && loggedInUserId.equals(assignedOfficerId);
+		
+		logger.info("Authenticated user ID='{}', assigned officer ID='{}', is assigned officer='{}'",
+		        loggedInUserId, assignedOfficerId, isAssignedOfficer);
+		
+		if(!isAssignedOfficer) {
+			logger.error("User {} is not authorized to act on application Id {})",
+					loggedInUserId, applicationId);
+			throw new RequestException(ErrorCode.USER_NOT_AUTHORIZED.getErrorCode(),
+					ErrorCode.USER_NOT_AUTHORIZED.getErrorMessage());
+		}
 		
 		switch (request.getStatus()) {
 			case CommonConstants.APPROVE_STATUS:
@@ -436,35 +705,112 @@ public class ApplicationServiceImpl implements ApplicationService {
 			case CommonConstants.ESCALATE_STATUS:
 				if (request.getSelectedOfficerLevel() != null && request.getSelectedOfficerLevel().equals(CommonConstants.MVS_LEGAL_OFFICER_ROLE)) {
 					escalateApplication(application, CommonConstants.MVS_LEGAL_OFFICER_ROLE,
-							StageCode.ASSIGNED_TO_LEGAL_OFFICER.getStage(), request, null, null);
+							StageCode.ASSIGNED_TO_LEGAL_OFFICER.getStage(), request, null, null, null);
 				}
+				else if (request.getSelectedOfficerLevel() != null && 
+						request.getSelectedOfficerLevel().equals(CommonConstants.MVS_DISTRICT_OR_INTERNATIONAL_OFFICER_ROLE)) {
+					ApplicationDetailsResponse appResponse = getApplicationDetails(application, false, false);
+					String nin = appResponse.getDemographics().get("NIN");
+					String applicantPlaceOfResidenceDistrict = getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceDistrict"));
+					String countyFromPacketManager = getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceCounty"));
+					logger.info("Place of residence county fetched from packet manager for registrationId: {} is: {}", applicationId, countyFromPacketManager);
+					logger.info("NIN for the Application ID {} is: {}", applicationId, nin);
+
+					String residenceStatus = null;
+					
+					if(nin != null) {
+						DemographicDetailsDTO demographicDetailsDTO = getDemographicDetails(nin);
+						residenceStatus = demographicDetailsDTO.getIdentity().getResidenceStatus().get(0).getValue();
+						
+						logger.info("Residence Status for Application ID {} is : {}", applicationId, residenceStatus);
+					} else if (applicantPlaceOfResidenceDistrict != null || applicantPlaceOfResidenceDistrict != "") {
+						escalateApplication(application, CommonConstants.MVS_DISTRICT_OFFICER_ROLE,
+								StageCode.ASSIGNED_TO_DISTRICT_OFFICER.getStage(), request, applicantPlaceOfResidenceDistrict, null, countyFromPacketManager);
+					}
+					else {
+						logger.info("NIN is null for Application ID {}, thus cannot escalate the application");
+						break;
+					}
+					
+					if(residenceStatus != null && !residenceStatus.trim().equals("")
+							&& !residenceStatus.isEmpty()
+							&& residenceStatus.equalsIgnoreCase(CommonConstants.OUTSIDE_UGANDA)) {
+						nin = appResponse.getDemographics().get("NIN");
+						
+						logger.info("NIN for the Application ID {} is: {}", applicationId, nin);
+						
+						if(nin != null) {
+							DemographicDetailsDTO demographicDetailsDTO = getDemographicDetails(nin);
+							String foreignCountry = demographicDetailsDTO.getIdentity().getApplicantForeignResidenceCountry().get(0).getValue();
+							String region = countryRegionMapping.getRegionForCountry(foreignCountry);
+							
+							logger.info("Application ID {} escalating to international officer for country: {} (region: {})", applicationId, foreignCountry, region);
+							
+							escalateApplication(application, CommonConstants.MVS_INTERNATIONAL_OFFICER,
+								StageCode.ASSIGNED_TO_MVS_INTERNATIONAL_OFFICER.getStage(), request, null, region, null);
+						} else {
+							logger.info("NIN is null for Application ID {}, thus cannot escalate the application", applicationId);
+						}
+						
+					} else if(residenceStatus != null && !residenceStatus.trim().equals("") 
+							&& !residenceStatus.isEmpty() 
+							&& residenceStatus.equalsIgnoreCase(CommonConstants.INSIDE_UGANDA)) {
+						nin = appResponse.getDemographics().get("NIN");
+						
+						logger.info("NIN for Application ID {} is: {}", applicationId, nin);
+						
+						if(nin != null) {
+							DemographicDetailsDTO demographicDetailsDTO = getDemographicDetails(nin);
+							String district = demographicDetailsDTO.getIdentity().getApplicantPlaceOfResidenceDistrict().get(0).getValue();
+							String countyFromIdRepo = demographicDetailsDTO.getIdentity().getApplicantPlaceOfResidenceCounty().get(0).getValue();
+							logger.info("Extracted district value is: {}", district);
+							logger.info("Extracted county value form id repo is: {}", countyFromIdRepo);
+							logger.info("Application ID {} escalating to {} district or to {} county", applicationId, district, countyFromIdRepo);
+							
+							escalateApplication(application, CommonConstants.MVS_DISTRICT_OFFICER_ROLE,
+									StageCode.ASSIGNED_TO_DISTRICT_OFFICER.getStage(), request, district, null, countyFromIdRepo);
+						} else {
+							logger.info("NIN is null for Application ID {}, thus cannot escalate the application", applicationId);
+						}
+						
+					} else if(residenceStatus == null){
+						logger.info("Residence status for NIN {} is null thus cannot escalate the application", appResponse.getDemographics().get("NIN"));
+					}
+				}
+				
 				else if(request.getSelectedOfficerLevel() != null && request.getSelectedOfficerLevel().equals(CommonConstants.MVS_DISTRICT_OFFICER_ROLE) ||
 						(request.getInsufficientDocuments() != null && request.getInsufficientDocuments())) {
 					ApplicationDetailsResponse appResponse = getApplicationDetails(application, false, false);
 					String district = getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceDistrict"));
+					String county = getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceCounty"));
 					String nin = appResponse.getDemographics().get("NIN");
 
 					if(district == null && nin != null) {
 						DemographicDetailsDTO demographicDetailsDTO = getDemographicDetails(nin);
 						district = demographicDetailsDTO.getIdentity().getApplicantPlaceOfResidenceDistrict().get(0).getValue();
+						county = demographicDetailsDTO.getIdentity().getApplicantPlaceOfResidenceCounty().get(0).getValue();
 					}
 
 					if(district == null && application.getResDistrict() != null) {
 						district = application.getResDistrict();
 					}
 
-					logger.info("Application ID {} escalating to {} district", applicationId, district);
+					logger.info("Application ID {} escalating to {} district or to {} county", applicationId, district, county);
 
 					escalateApplication(application, CommonConstants.MVS_DISTRICT_OFFICER_ROLE,
-							StageCode.ASSIGNED_TO_DISTRICT_OFFICER.getStage(), request, district, null);
+							StageCode.ASSIGNED_TO_DISTRICT_OFFICER.getStage(), request, district, null, county);
 				}
 				else if(request.getSelectedOfficerLevel() != null && request.getSelectedOfficerLevel().equals(CommonConstants.MVS_SUPERVISOR_ROLE)) {
 					escalateApplication(application, CommonConstants.MVS_SUPERVISOR_ROLE,
-							StageCode.ASSIGNED_TO_SUPERVISOR.getStage(), request, null, null);
+							StageCode.ASSIGNED_TO_SUPERVISOR.getStage(), request, null, null, null);
+				}
+				else if(request.getSelectedOfficerLevel() != null && request.getSelectedOfficerLevel().equals(CommonConstants.MVS_MANAGER)) {
+					escalateApplication(application, CommonConstants.MVS_MANAGER,
+							StageCode.ASSIGNED_TO_MVS_MANAGER.getStage(), request, null, null, null);
 				}
 				else if(request.getSelectedOfficerLevel() != null && request.getSelectedOfficerLevel().equals(CommonConstants.MVS_EXECUTIVE_DIRECTOR)) {
 					escalateApplication(application, CommonConstants.MVS_EXECUTIVE_DIRECTOR,
-							StageCode.ASSIGNED_TO_EXECUTIVE_DIRECTOR.getStage(), request, null, null);
+							StageCode.ASSIGNED_TO_EXECUTIVE_DIRECTOR.getStage(), request, null, null, null);
 				}
 				else if(request.getSelectedOfficerLevel() != null && request.getSelectedOfficerLevel().equals(CommonConstants.MVS_INTERNATIONAL_OFFICER)) {
 					ApplicationDetailsResponse appResponse = getApplicationDetails(application, false, false);
@@ -475,7 +821,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 				    logger.info("Application ID {} escalating to international officer for country: {} (region: {})", 
 				            applicationId, foreignCountry, region);
 					escalateApplication(application, CommonConstants.MVS_INTERNATIONAL_OFFICER,
-							StageCode.ASSIGNED_TO_MVS_INTERNATIONAL_OFFICER.getStage(), request, null, region);
+							StageCode.ASSIGNED_TO_MVS_INTERNATIONAL_OFFICER.getStage(), request, null, region, null);
 				}
 				else {
 					logger.error("Application already escalated to highest level");
@@ -486,6 +832,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 			case CommonConstants.RECOMMEND_FOR_APPROVAL_STATUS:
 				ApplicationDetailsResponse appResponse = getApplicationDetails(application, false, false);
 				String district = getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceDistrict"));
+				String region = null;
 				String nin = appResponse.getDemographics().get("NIN");
 
 				if(district == null && nin != null) {
@@ -493,10 +840,21 @@ public class ApplicationServiceImpl implements ApplicationService {
 					district = demographicDetailsDTO.getIdentity().getApplicantPlaceOfResidenceDistrict().get(0).getValue();
 				}
 
-				logger.info("Application ID {} escalating to {} sro", applicationId, district);
+				if(district == null && application.getResDistrict() != null) {
+					district = application.getResDistrict();
+				}
+				
+				if(appResponse.getDemographics() != null &&
+				   appResponse.getDemographics().get("residenceStatus") != null &&
+				   getDemoValue(appResponse.getDemographics().get("residenceStatus")) != null &&
+				   (getDemoValue(appResponse.getDemographics().get("residenceStatus")).equalsIgnoreCase(CommonConstants.OUTSIDE_UGANDA))) {
+					region = "CENTRAL REGION";
+				}
+
+				logger.info("Application ID {} escalating to {} sro", applicationId, district!=null ? district : region);
 
 				escalateApplication(application, CommonConstants.MVS_SENIOR_REGISTRATION_OFFICER,
-						StageCode.ASSIGNED_TO_MVS_SENIOR_REGISTRATION_OFFICER.getStage(), request, district, null);
+						StageCode.ASSIGNED_TO_MVS_SENIOR_REGISTRATION_OFFICER.getStage(), request, district, region, null);
 				break;
 			default:
 				throw new RequestException(
@@ -518,9 +876,24 @@ public class ApplicationServiceImpl implements ApplicationService {
 		
 		MVSApplication application = getApplicationById(applicationId);
 		
+		String loggedInUserId = UserDetailUtil.getLoggedInUserId();		
+		String assignedOfficerId = application.getAssignedOfficerId();
+		boolean isAssignedOfficer = loggedInUserId != null && loggedInUserId.equals(assignedOfficerId);
+		
+		logger.info("Authenticated user ID='{}', assigned officer ID='{}', is assigned officer='{}'",
+				loggedInUserId, assignedOfficerId, isAssignedOfficer);
+		
+		if(!isAssignedOfficer) {
+			logger.error("User {} is not authorized to act on application Id {})",
+					loggedInUserId, applicationId);
+			throw new RequestException(ErrorCode.USER_NOT_AUTHORIZED.getErrorCode(),
+					ErrorCode.USER_NOT_AUTHORIZED.getErrorMessage());
+		}
+		
 		if(application.getAssignedOfficerRole().equals(CommonConstants.MVS_DISTRICT_OFFICER_ROLE) ||
 				application.getAssignedOfficerRole().equals(CommonConstants.MVS_LEGAL_OFFICER_ROLE) ||
-				application.getAssignedOfficerRole().equals(CommonConstants.MVS_EXECUTIVE_DIRECTOR)) {
+				application.getAssignedOfficerRole().equals(CommonConstants.MVS_EXECUTIVE_DIRECTOR) ||
+				application.getAssignedOfficerRole().equals(CommonConstants.MVS_INTERNATIONAL_OFFICER)) {
 			ApplicationDetailsResponse appResponse = getApplicationDetails(application, false, false);
 			sendNotification(application, schInterviewDTO, appResponse);
 			scheduleInterview(application, schInterviewDTO.getDistrict(), appResponse);
@@ -544,7 +917,9 @@ public class ApplicationServiceImpl implements ApplicationService {
 		
 		MVSApplication application = getApplicationById(applicationId);
 		
-		if(application.getAssignedOfficerRole().equals(CommonConstants.MVS_DISTRICT_OFFICER_ROLE)) {
+		if(application.getAssignedOfficerRole().equals(CommonConstants.MVS_DISTRICT_OFFICER_ROLE)
+				|| application.getAssignedOfficerRole().equals(CommonConstants.MVS_INTERNATIONAL_OFFICER)
+				|| application.getAssignedOfficerRole().equals(CommonConstants.MVS_LEGAL_OFFICER_ROLE)) {
 			uploadToPacketManager(application, documentDTO);
 			// approveApplication(application, "Documents uploaded");
 			 if (documentDTO.getDocuments() != null && !documentDTO.getDocuments().isEmpty()) {
@@ -575,14 +950,17 @@ public class ApplicationServiceImpl implements ApplicationService {
 		return response;
 	}
 	
-	private OfficerDetailDTO fetchOfficerForAssignment(String role, OfficerAssignment officerAssignment, String district, String region) {
+	private OfficerDetailDTO fetchOfficerForAssignment(String role, OfficerAssignment officerAssignment, String district, String region, String county) {
 		if (officerDetailMap == null || officerDetailMap.isEmpty()) {
 			fetchUsers();
 		}
 		
 		logger.info("Fetching officer with role: {} for assignment", role);
 		
-		List<OfficerDetailDTO> officers = officerDetailMap.get(role);
+		List<OfficerDetailDTO> officerList = officerDetailMap.get(role);
+		//null check
+		if(officerList == null) officerList = Collections.emptyList();
+		List<OfficerDetailDTO> officers = new ArrayList<>(new LinkedHashSet<>(officerList));
 		
 		if (officers == null || officers.isEmpty()) {
 			logger.error("No Officer available for assignment, for role: " + role);
@@ -594,6 +972,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 			//fetch officer by district
 			if (district != null) {
 				List<OfficerDetailDTO> disOfficers = districtOfficerMap.get(district);
+				List<OfficerDetailDTO> disOfficersForCounty = districtOfficerMap.get(county);
 				
 				if (disOfficers != null && !disOfficers.isEmpty()) {
 
@@ -610,6 +989,19 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 					return assignedOfficer;
 
+				} else if(disOfficersForCounty != null && !disOfficersForCounty.isEmpty()) {
+					String nextOfficerId = districtOfficerAssignment.get(county);
+
+					OfficerDetailDTO assignedOfficer = disOfficersForCounty.stream()
+							.filter(o -> o.getUserId().equals(nextOfficerId))
+							.findFirst()
+							.orElse(disOfficersForCounty.get(0));
+
+					int currentIndex = disOfficersForCounty.indexOf(assignedOfficer);
+					int newNextOfficerIndex = (currentIndex + 1) % disOfficersForCounty.size();
+					districtOfficerAssignment.put(county, disOfficersForCounty.get(newNextOfficerIndex).getUserId());
+
+					return assignedOfficer;
 				} else {
 					throw new RequestException(ErrorCode.NO_OFFICER_FOR_DISTRICT.getErrorCode(),
 							String.format(ErrorCode.NO_OFFICER_FOR_DISTRICT.getErrorMessage(), district));
@@ -621,13 +1013,21 @@ public class ApplicationServiceImpl implements ApplicationService {
 		}
 		
 		if (CommonConstants.MVS_SENIOR_REGISTRATION_OFFICER.equals(role)) {
-			//fetch officer by district
+			String regionName = null;
+
 			if (district != null) {
-				List<OfficerDetailDTO> seniorRegistrationOfficers = seniorRegistrationOfficerMap.get(district);
+				Optional<DistrictOffice> districtOffice = districtOfficeRepository.findByDistrictNameIgnoreCase(district);
+				regionName = districtOffice.get().getRegionName();
+			} else {
+				regionName = region;
+			}
+
+			if (regionName != null) {
+				List<OfficerDetailDTO> seniorRegistrationOfficers = seniorRegistrationOfficerMap.get(regionName);
 				
 				if (seniorRegistrationOfficers != null && !seniorRegistrationOfficers.isEmpty()) {
 
-					String nextOfficerId = seniorRegistrationOfficerAssignment.get(district);
+					String nextOfficerId = seniorRegistrationOfficerAssignment.get(regionName);
 
 					OfficerDetailDTO assignedOfficer = seniorRegistrationOfficers.stream()
 							.filter(o -> o.getUserId().equals(nextOfficerId))
@@ -636,13 +1036,13 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 					int currentIndex = seniorRegistrationOfficers.indexOf(assignedOfficer);
 					int newNextOfficerIndex = (currentIndex + 1) % seniorRegistrationOfficers.size();
-					seniorRegistrationOfficerAssignment.put(district, seniorRegistrationOfficers.get(newNextOfficerIndex).getUserId());
+					seniorRegistrationOfficerAssignment.put(regionName, seniorRegistrationOfficers.get(newNextOfficerIndex).getUserId());
 
 					return assignedOfficer;
 
 				} else {
 					throw new RequestException(ErrorCode.NO_OFFICER_FOR_DISTRICT.getErrorCode(),
-							String.format(ErrorCode.NO_OFFICER_FOR_DISTRICT.getErrorMessage(), district));
+							String.format(ErrorCode.NO_OFFICER_FOR_DISTRICT.getErrorMessage(), regionName));
 				}
 			} else {
 				throw new RequestException(ErrorCode.DISTRICT_NOT_PRESENT.getErrorCode(),
@@ -700,9 +1100,15 @@ public class ApplicationServiceImpl implements ApplicationService {
 			return selectedOfficer;
 		}
 		else {
-			logger.error("No Officer available for assignment");
-			throw new RequestException(ErrorCode.OFFICER_FOR_ID_NOT_AVAILABLE.getErrorCode(),
-					ErrorCode.OFFICER_FOR_ID_NOT_AVAILABLE.getErrorMessage());
+			logger.info("Officer not available for assignment thus assigning the application to first officer in the list");
+			optionalOff = officers.stream().findFirst();
+			OfficerDetailDTO selectedOfficer = optionalOff.get();
+			logger.info("Selected officer for assignment is: {}", selectedOfficer);
+			
+			int currentIndex = officers.indexOf(selectedOfficer);
+			OfficerDetailDTO nextOfficer = officers.get((currentIndex + 1) % officers.size());
+			officerAssignment.setUserId(nextOfficer.getUserId());
+			return selectedOfficer;
 		}
 	}
 
@@ -721,7 +1127,8 @@ public class ApplicationServiceImpl implements ApplicationService {
 	    userApp.setCrDTimes(app.getCrDTimes());
 	    userApp.setStatusComment(app.getStatusComment());
 	    userApp.setFoundLink(app.getFoundLink());
-	    userApp.setAgeGroup(app.getAgeGroup());;
+	    userApp.setAgeGroup(app.getAgeGroup());
+	    userApp.setMatchedRegIds(app.getMatchedRegIds());
 	    
 	    if (app.getEscalationDetails() != null) {
 	        app.getEscalationDetails().forEach(esc -> {
@@ -731,9 +1138,19 @@ public class ApplicationServiceImpl implements ApplicationService {
 	                userApp.setSupervisorEscDetails(esc);
 	            } else if (CommonConstants.MVS_LEGAL_OFFICER_ROLE.equals(esc.getLevel())) {
 					userApp.setLegalEscDetails(esc);
+				} else if (CommonConstants.MVS_DISTRICT_OFFICER_ROLE.equals(esc.getLevel())) {
+					//setting the category as the application is Recommended for approval from
+					esc.setCategory("Additional documents Uploaded");
+					userApp.setDistrictEscDetails(esc);
 				}
 	        });
 	    }
+	    
+	    userApp.setSurname(app.getSurname());
+	    userApp.setGivenName(app.getGivenName());
+	    userApp.setDateOfBirth(app.getDateOfBirth());
+	    userApp.setResDistrict(app.getResDistrict());
+	    userApp.setApplicantPlaceOfEnrolmentDistrict(app.getApplicantPlaceOfEnrolmentDistrict());
 	    
 	    return userApp;
 	}
@@ -776,8 +1193,175 @@ public class ApplicationServiceImpl implements ApplicationService {
 	            response = cryptoUtil.decrypt(response);
 	        }
 	        
+	        response = new String(response.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8);
 	        DataShareResponseDto dataShareResponse = objectMapper.readValue(response, DataShareResponseDto.class);
-
+	        
+	        Map<String, String> demographicsMap = new HashMap<>(dataShareResponse.getIdentity());
+	        
+	        String lostCardService = env.getProperty("LOST");
+	        String COPService = env.getProperty("UPDATE");
+	        String renewalService = env.getProperty("RENEWAL");
+	        String getFirstService = env.getProperty("FIRSTID");
+	        String migrationService = env.getProperty("MIGRATOR");
+	        logger.info("Retrieved LOST card service value from properties: {}", lostCardService);
+	        logger.info("Retrieved COP card service value from properties: {}", COPService);
+	        logger.info("Retrived RENEWAL service from properties: {}", renewalService);
+	        logger.info("Retrieved GETFIRST service from properties: {}", getFirstService);
+	        logger.info("Retrived MIGRATOR service from properties: {}", migrationService);
+	        
+	        String applicationService = application.getService();
+	        logger.info("Current application service: {}", applicationService);
+	        
+	        if(applicationService != null && !applicationService.trim().isEmpty() &&
+	        		applicationService.equalsIgnoreCase(migrationService)) {
+	        	logger.info("Processing service: {} for application with ID: {}", applicationService, application.getRegId());
+	        	logger.info("The age group for the registration id: {} is: {}", application.getRegId(), application.getAgeGroup());
+	        	
+	        	if(application.getAgeGroup().equalsIgnoreCase(CommonConstants.MINOR) || 
+	        			application.getAgeGroup().equalsIgnoreCase(CommonConstants.INFANT)) {
+	        		demographicsMap.put(CommonConstants.USER_SERVICE, env.getProperty("MIGRATOR"));
+	        	} else {
+	        		demographicsMap.put(CommonConstants.USER_SERVICE, env.getProperty("RENEWAL"));
+	        	}
+	        	
+	        	logger.info("Updated the user service for Registration ID: {} as {}", application.getRegId(), applicationService);
+	        }
+	        
+	        if(applicationService != null && !applicationService.trim().isEmpty() && 
+	        		(applicationService.equalsIgnoreCase(lostCardService) || 
+	        		applicationService.equalsIgnoreCase(COPService)) || 
+	        		applicationService.equalsIgnoreCase(renewalService) ||
+	        		applicationService.equalsIgnoreCase(getFirstService)) {
+	        	logger.info("Processing service: {} for application with ID: {}", applicationService, application.getRegId());
+	        	
+	        	String nin = demographicsMap.get(CommonConstants.NIN);
+	        	logger.info("Retrieved NIN from demographics: {}", nin);
+	        	
+	        	if(nin != null) {
+	        		try {
+	        			logger.info("Fetching previous demographic details from ID repository for NIN");
+	        			DemographicDetailsDTO previousDemographics = getDemographicDetails(nin);
+	        			
+	        			List<LanguageValue> surname = previousDemographics.getIdentity().getSurname();
+	        			logger.info("Retrieved surname from ID repository: {}",surname);
+	        			
+	    	        	List<LanguageValue> givenName = previousDemographics.getIdentity().getGivenName();
+	    	        	logger.info("Retrieved givenname from ID repository: {}",givenName);
+	    	        	
+	    	        	if(surname != null && !surname.isEmpty()) {
+	    	        		String surnameJson = objectMapper.writeValueAsString(surname);
+	    	        		if(applicationService.equalsIgnoreCase(lostCardService) || 
+	    	        				applicationService.equalsIgnoreCase(renewalService) ||
+	    	        				applicationService.equalsIgnoreCase(getFirstService)) {
+		    	        		demographicsMap.put(CommonConstants.SURNAME, surnameJson);
+	    	        		} else if(applicationService.equalsIgnoreCase(COPService)) {
+	    	        			demographicsMap.put(CommonConstants.COP_SURNAME_PREVIOUS, surnameJson);
+	    	        		}
+	    	        	} else {
+	    	        		logger.info("Surname is null thus not adding to demographics map");
+	    	        	}
+	    	        	
+	    	        	if(givenName != null && !givenName.isEmpty()) {
+	    	        		String givenNameJson = objectMapper.writeValueAsString(givenName);
+	    	        		if(applicationService.equalsIgnoreCase(lostCardService) || 
+	    	        				applicationService.equalsIgnoreCase(renewalService) ||
+	    	        				applicationService.equalsIgnoreCase(getFirstService)) {
+	    	        			demographicsMap.put(CommonConstants.GIVEN_NAME, givenNameJson);
+	    	        		} else if(applicationService.equalsIgnoreCase(COPService)) {
+	    	        			demographicsMap.put(CommonConstants.COP_GIVEN_NAME_PREVIOUS, givenNameJson);
+	    	        		}
+	    	        	} else {
+	    	        		logger.info("Given name is null thus not adding to demographics map");
+	    	        	}
+	    	        	
+	    	        	logger.info("Successfully added surname and given name to demographics for service: {} application: {}",
+	    	        			applicationService, application.getRegId());
+	    	        	
+	    	        	if(applicationService.equalsIgnoreCase(COPService) || 
+	    	        			applicationService.equalsIgnoreCase(getFirstService)) {
+	    	        		
+	    	        		String email = previousDemographics.getIdentity().getEmail();
+		        			logger.info("Retrieved email from ID repository: {}",email);
+		        			
+		    	        	String dateOfBirth = previousDemographics.getIdentity().getDateOfBirth();
+		    	        	logger.info("Retrieved dateOfBirth from ID repository: {}",dateOfBirth);
+		    	        	
+		    	        	String ninPrevious = previousDemographics.getIdentity().getNin();
+		    	        	logger.info("Retrieved ninPrevious from ID repository: {}",ninPrevious);
+		    	        	
+		    	        	String phone = previousDemographics.getIdentity().getPhone();
+		    	        	logger.info("Retrieved phone from ID repository: {}",phone); 
+		    	        	
+		    	        	String homePhoneNumber = previousDemographics.getIdentity().getHomePhoneNumber();
+		    	        	logger.info("Retrieved home phone from ID repository: {}",homePhoneNumber); 
+		    	        	
+		    	        	List<LanguageValue> countryCode = previousDemographics.getIdentity().getCountryCode();
+		    	        	logger.info("Retrieved home phone from ID repository: {}",countryCode); 
+		    	        		
+		    	        	if(applicationService.equalsIgnoreCase(COPService)) {
+		    	        		
+		    	        		if(email != null && !email.isEmpty()) {
+			    	        		demographicsMap.put(CommonConstants.COP_EMAIL_PREVIOUS, email);
+			    	        	} else {
+			    	        		logger.info("Email is null thus not adding to demographics map");
+			    	        	}
+			    	        	
+			    	        	if(dateOfBirth != null && !dateOfBirth.isEmpty()) {
+			    	        		demographicsMap.put(CommonConstants.COP_DATE_OF_BIRTH_PREVIOUS, dateOfBirth);
+			    	        	} else {
+			    	        		logger.info("Date Of Birth is null thus not adding to demographics map");
+			    	        	}
+			    	        	
+			    	        	if(ninPrevious != null && !ninPrevious.isEmpty()) {
+			    	        		demographicsMap.put(CommonConstants.COP_NIN_PREVIOUS, ninPrevious);
+			    	        	} else {
+			    	        		logger.info("NIN is null thus not adding to demographics map");
+			    	        	}
+			    	        	
+			    	        	if(phone != null && !phone.isEmpty()) {
+			    	        		demographicsMap.put(CommonConstants.COP_PHONE_PREVIOUS, phone);
+			    	        	} else {
+			    	        		logger.info("Phone is null thus not adding to demographics map");
+			    	        	}
+			    	        	
+			    	        	if(homePhoneNumber != null && !homePhoneNumber.isEmpty()) {
+			    	        		demographicsMap.put(CommonConstants.COP_HOME_PHONE_NUMBER_PREVIOUS, homePhoneNumber);
+			    	        	} else {
+			    	        		logger.info("Home phone number is null thus not adding to demographics map");
+			    	        	}
+			    	        	
+			    	        	if(countryCode != null && !countryCode.isEmpty()) {
+			    	        		String countryCodeJson = objectMapper.writeValueAsString(countryCode);
+			    	        		demographicsMap.put(CommonConstants.COP_COUNTRY_CODE_PREVIOUS, countryCodeJson);
+			    	        	} else {
+			    	        		logger.info("Country Code is null thus not adding to demographics map");
+			    	        	}
+			    	        	
+		    	        	} else if(applicationService.equalsIgnoreCase(getFirstService)) {
+		    	        		
+		    	        		if (demographicsMap.get(CommonConstants.DATE_OF_BIRTH) ==null && dateOfBirth != null && !dateOfBirth.isEmpty()) {
+		    	        			demographicsMap.put(CommonConstants.DATE_OF_BIRTH, dateOfBirth);
+		    	        		} else {
+		    	        			logger.info("Date of birth is null or already present thus not adding to demographics map for the GETFIRST ID Service");
+		    	        		}
+		    	        		
+		    	        		if(demographicsMap.get(CommonConstants.PHONE) == null && phone != null && !phone.isEmpty()) {
+		    	        			demographicsMap.put(CommonConstants.PHONE, phone);
+		    	        		} else {
+		    	        			logger.info("Phone number is null or already present thus not adding to demographics map for the GETFIRST ID Service");
+		    	        		}
+		    	        	}
+	    	        	}
+	    	        	
+	        		}catch (Exception e) {
+	        			logger.error("Error fetching surname and given name from idrepo: {}", e.getMessage());
+	        		}
+	        	} else {
+	        		logger.info("NIN is null for Lost/Replacement or COP card application {}, cannot fetch previous demographics",
+	        				application.getRegId());
+	        	}
+	        }
+	        
 	        ApplicationDetailsResponse applicationDetailsResponse = new ApplicationDetailsResponse();
 	        
 			if (dataShareResponse.getBiometrics() != null && includeBiometrics) {
@@ -812,7 +1396,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 		    applicationDetailsResponse.setStatusComment(application.getStatusComment());
 		    applicationDetailsResponse.setFoundLink(application.getFoundLink());
 		    applicationDetailsResponse.setAgeGroup(application.getAgeGroup());
-		    applicationDetailsResponse.setDemographics(dataShareResponse.getIdentity());
+		    applicationDetailsResponse.setDemographics(demographicsMap);
 		    applicationDetailsResponse.setUploadDocList(application.getUploadDocList());
 		    
 		    logger.info("Successfully fetched application details for ID: {}", application.getRegId());
@@ -888,6 +1472,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 			response.setRegId(application.getRegId());
 			response.setStatus(StageCode.APPROVED.getStage());
 			response.setComment(comment);
+			response.setService(serviceProperties.toCode(application.getService()));
 			ResponseEntity<Object> responseEntity = new ResponseEntity<>(response, HttpStatus.OK);
 			listener.sendToQueue(responseEntity, 1);
 		} catch (JsonProcessingException | UnsupportedEncodingException e) {
@@ -904,7 +1489,6 @@ public class ApplicationServiceImpl implements ApplicationService {
 		application.setUpdatedBy(UserDetailUtil.getLoggedInUserId());
 		application.setUpdatedTimes(LocalDateTime.now());
 		mVSApplicationRepo.save(application);
-		
 		DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd-MM-yyyy");
 		//send back to mvs stage
 		logger.info("Notifying mvs stage for rejection");
@@ -914,6 +1498,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 			response.setStatus(StageCode.REJECTED.getStage());
 			response.setComment(comment);
 			response.setCategory(rejectionCategory);
+			response.setService(serviceProperties.toCode(application.getService()));
 			response.setActionDate(LocalDate.now().format(formatter));
 			ResponseEntity<Object> responseEntity = new ResponseEntity<>(response, HttpStatus.OK);
 			listener.sendToQueue(responseEntity, 1);
@@ -926,26 +1511,90 @@ public class ApplicationServiceImpl implements ApplicationService {
 		DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd-MM-yyyy");
 		String email = appResponse.getDemographics().get("email");
         String phone = appResponse.getDemographics().get("phone");
+
+		if (application.getServiceType().equalsIgnoreCase("Alien Deactivated")) {
+			email = appResponse.getDemographics().get("DCICemail");
+			phone = appResponse.getDemographics().get("DCICphone");
+		}
+
+		String userServiceType = application.getServiceType();
         String district = schInterviewDTO.getDistrict() == null ? 
         		getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceDistrict")) : schInterviewDTO.getDistrict();
-        
+
+		String userService = null;
+		if("Alien New Registration".equalsIgnoreCase(userServiceType)) {
+			userService = userServiceType;
+		} else if ("Renewal of Alien".equalsIgnoreCase(userServiceType)) {
+			userService = userServiceType;
+		} else if ("Alien Replacement".equalsIgnoreCase(userServiceType)) {
+			userService = userServiceType;
+		} else {
+			userService = application.getService();
+		}
+		
         Map<String, Object> attributes = new HashMap<>();
 		attributes.put("APPLICATION_ID", application.getRegId());
 		attributes.put("MVS_CR_DATE", application.getCrDTimes().toLocalDate().format(formatter));
+		attributes.put("SERVICE", userService);
 		attributes.put("DISTRICT", district);
 		attributes.put("INTERVIEW_EXPIRY_DATE", LocalDate.now().plusDays(interviewValidDays).format(formatter));
 		attributes.put("REVIEW_CONTENT", schInterviewDTO.getContent());
-        
+		
+		String emailTemplateTypeCode = getEmailTemplateByRole(application.getAssignedOfficerRole());
+        String subject = getSubjectByRole(application.getAssignedOfficerRole(), attributes, schInterviewDTO);
 		if (email != null) {
-			sendEmail(email, schInterviewDTO.getSubject(), attributes, emailTemplateTypeCode);
+			try {
+				sendEmail(email, subject, attributes, emailTemplateTypeCode);
+			} catch (Exception ex) {
+				logger.error("Failed to send email notification but continuing with interview scheduling: {}", ex.getMessage());			
+			}
 		} else {
 			logger.warn("Email Id not available for the application");
 		}
 		
 		if (phone != null) {
-			sendSMS(phone, attributes);
+			try {
+				String smsTemplateTypeCode = getSmsTemplateByRole(application.getAssignedOfficerRole());
+				sendSMS(phone, attributes, smsTemplateTypeCode);
+			} catch (Exception ex) {
+				logger.error("Failed to send sms notification but continuing with interview scheduling: {}", ex.getMessage());
+			}
 		} else {
 			logger.warn("Phone number not available for the application");
+		}
+	}
+	
+	private String getEmailTemplateByRole(String assignedOfficerRole) {
+		if(CommonConstants.MVS_LEGAL_OFFICER_ROLE.equals(assignedOfficerRole) || CommonConstants.MVS_EXECUTIVE_DIRECTOR.equals(assignedOfficerRole)) {
+			return legalOfficerAndEdEmailTemplateTypeCode;
+		} else {
+			return emailTemplateTypeCode;
+		}
+	}
+	
+	private String getSubjectByRole(String assignedOfficerRole, Map<String, Object> attributes,
+			SchInterviewDTO schInterviewDTO) {
+		try {
+
+			if (CommonConstants.MVS_LEGAL_OFFICER_ROLE.equals(assignedOfficerRole)
+					|| CommonConstants.MVS_EXECUTIVE_DIRECTOR.equals(assignedOfficerRole)) {
+				InputStream subStream = templateGenerator.getTemplate(subjectTemplateTypeCode, attributes, "eng");
+				String subjectArtifact = IOUtils.toString(subStream, ENCODING);
+				return subjectArtifact;
+			} else {
+				return schInterviewDTO.getSubject();
+			}
+		} catch (Exception ex) {
+			logger.error("Failed to generate subject template, falling back to default subject: {}", ex.getMessage());
+			return schInterviewDTO.getSubject() != null ? schInterviewDTO.getSubject() : "Action Required – Personal Verification for Your Application";
+		}
+	}
+	
+	private String getSmsTemplateByRole(String assignedOfficerRole) {
+		if(CommonConstants.MVS_LEGAL_OFFICER_ROLE.equals(assignedOfficerRole) || CommonConstants.MVS_EXECUTIVE_DIRECTOR.equals(assignedOfficerRole)) {
+			return legalOfficerAndEdSmsTemplateTypeCode;
+		} else {
+			return smsTemplateTypeCode;
 		}
 	}
 	
@@ -1004,7 +1653,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 	}
 	
 	private void escalateApplication(MVSApplication application, String roleToAssign, String stage,
-			UpdateStatusRequest request, String district, String region) {
+			UpdateStatusRequest request, String district, String region, String county) {
 		logger.info("Escalating application to next level");
 		
 		OfficerAssignment officerAssignment = null;
@@ -1017,7 +1666,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 			officerAssignment = new OfficerAssignment();
 		}
 		
-		OfficerDetailDTO selectedOfficer = fetchOfficerForAssignment(roleToAssign, officerAssignment, district, region);
+		OfficerDetailDTO selectedOfficer = fetchOfficerForAssignment(roleToAssign, officerAssignment, district, region, county);
 		
 		if(selectedOfficer != null) {
 			String assignedRole = application.getAssignedOfficerRole();
@@ -1045,6 +1694,9 @@ public class ApplicationServiceImpl implements ApplicationService {
 			
 			application.setUpdatedBy(UserDetailUtil.getLoggedInUserId());
 			application.setUpdatedTimes(LocalDateTime.now());
+			
+			//set assignedDate
+			application.setAssignedDate(LocalDateTime.now());
 			
 			mVSApplicationRepo.save(application);
 			
@@ -1084,9 +1736,28 @@ public class ApplicationServiceImpl implements ApplicationService {
 						.collect(Collectors.toList()) : null; 
 		appHistory.setEscalationDetails(escalationDetailsCopy);
 		
+		//setting the assign date for escalation
+		
+		if (escalationDetailsCopy != null && !escalationDetailsCopy.isEmpty()) {
+		    EscalationDetailsDTO latestEscalation = escalationDetailsCopy.get(escalationDetailsCopy.size() - 1);
+		    appHistory.setAssignedDate(latestEscalation.getEscDTimes());
+		}else {
+		    // If no escalation details -- mvs_officer
+		    appHistory.setAssignedDate(application.getCrDTimes());
+		}
+		
 		appHistory.setCreatedBy(application.getCreatedBy());
 		appHistory.setCrDTimes(LocalDateTime.now());
 		appHistory.setStatusComment(application.getStatusComment());
+		appHistory.setReferenceURL(application.getReferenceURL());
+		appHistory.setIsDeleted(application.getIsDeleted());
+		appHistory.setSource(application.getSource());
+		appHistory.setRefId(application.getRefId());
+		appHistory.setSchemaVersion(application.getSchemaVersion());
+		appHistory.setFoundLink(application.getFoundLink());
+		appHistory.setAgeGroup(application.getAgeGroup());
+		appHistory.setResDistrict(application.getResDistrict());
+		appHistory.setUploadDocList(application.getUploadDocList());
 		return appHistory;
 	}
 	
@@ -1189,7 +1860,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 	}
 	
 	
-	private void sendSMS(String phone, Map<String, Object> attributes) {
+	private void sendSMS(String phone, Map<String, Object> attributes, String smsTemplateTypeCode) {
 		logger.info("Sending SMS notification");
 		
 		try {
@@ -1244,11 +1915,21 @@ public class ApplicationServiceImpl implements ApplicationService {
 		updateRequest.setComment("Interview required for further clarifications");
 
 		String officerRole = application.getAssignedOfficerRole();
-
+		
 		if(officerRole.equals(CommonConstants.MVS_DISTRICT_OFFICER_ROLE)) {
+			
+			String county = getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceCounty"));
+			String nin = appResponse.getDemographics().get("NIN");
+			
+			if (county == null && nin != null) {
+				DemographicDetailsDTO demographicDetailsDTO = getDemographicDetails(nin);
+				county = demographicDetailsDTO.getIdentity().getApplicantPlaceOfResidenceCounty().get(0).getValue();
+			}
+			
+			logger.info("Fetched county value for the application Id: {} is: {}", application.getRegId(), county);
+			
 			if (district == null) {
 				district = getDemoValue(appResponse.getDemographics().get("applicantPlaceOfResidenceDistrict"));
-				String nin = appResponse.getDemographics().get("NIN");
 
 				if(district == null && nin != null) {
 					DemographicDetailsDTO demographicDetailsDTO = getDemographicDetails(nin);
@@ -1261,7 +1942,7 @@ public class ApplicationServiceImpl implements ApplicationService {
 			}
 
 			escalateApplication(application, CommonConstants.MVS_DISTRICT_OFFICER_ROLE,
-					StageCode.INTERVIEW_SCHEDULED.getStage(), updateRequest, district, null);
+					StageCode.INTERVIEW_SCHEDULED.getStage(), updateRequest, district, null, county);
 		}
 		else {
 			application.setStage(StageCode.INTERVIEW_SCHEDULED.getStage());
@@ -1272,33 +1953,19 @@ public class ApplicationServiceImpl implements ApplicationService {
 		}
 	}
 	 
-	@Scheduled(cron = "${manual.verification.cron.expression:0 0/3 * * * ?}")
+	@Scheduled(cron = "${manual.verification.cron.expression:0 0 0/8 * * ?}")
 	public void fetchUsers() {
 		logger.info("Fetching user details for assignment");
-        HttpHeaders headers = new HttpHeaders();
-        headers.set("Content-Type", "application/json");
-        HttpEntity<String> entity = new HttpEntity<>(headers);
-        UriComponentsBuilder uriComponentsBuilder = UriComponentsBuilder.fromUriString(userDetailsUrl);
-        Map<String, String> pathParams = new HashMap<>();
-
+        
 		officerRoles.forEach(role -> {
-			pathParams.put("role-name", role);
-			
 	        try {
-				ResponseEntity<String> response = keycloakRestTemplate.exchange(uriComponentsBuilder.buildAndExpand(pathParams).toString(),
-						HttpMethod.GET, entity, String.class);
+	        	List<OfficerDetailDTO> allUserDetails = fetchAllUsers(role);
+	        	allUserDetails.sort((o1, o2) -> o1.getUserId().compareTo(o2.getUserId()));
+				officerDetailMap.put(role, allUserDetails);
 				
-				if(response.getBody() != null) {
-					JsonNode node = objectMapper.readTree(response.getBody());
-				    List<OfficerDetailDTO> userDetails = mapUsersToUserDetailDto(node, role);
-					
-				    userDetails.sort((o1, o2) -> o1.getUserId().compareTo(o2.getUserId()));
-				    officerDetailMap.put(role, userDetails);
-				    logger.info("{} users fetched for role: {}", userDetails.size(), role);
-				}
-			} catch (RestClientException e) {
-				logger.error("Unable to fetch user details for role: {}, error: {}", role, e);
-			} catch (Exception exc) {
+				logger.info("{} users fetched for role: {}", allUserDetails.size(), role);
+				
+				} catch (Exception exc) {
 				logger.error("Unable to fetch user details for role: {}, error: {}", role, exc);
 			}
 		});
@@ -1306,6 +1973,68 @@ public class ApplicationServiceImpl implements ApplicationService {
 		populateMapsForDisOfficers();
 		populateMapsForInternationalOfficers();
 		populateMapsForSeniorRegistrationOfficers();
+		//writeOfficerDetailMapToFile();
+	}
+	
+	private List<OfficerDetailDTO> fetchAllUsers(String role) throws Exception {
+		List<OfficerDetailDTO> allUsers = new ArrayList<>();
+		
+		int first = 0;
+		int max = usersFetchMaxSize;
+		boolean hasMore = true;
+		
+		HttpHeaders headers = new HttpHeaders();
+		headers.set("Content-Type", "application/json");
+		HttpEntity<String> entity =new HttpEntity<>(headers);
+		
+		while (hasMore) {
+			UriComponentsBuilder uriComponentsBuilder = UriComponentsBuilder.fromUriString(userDetailsUrl)
+					.queryParam("first", first)
+					.queryParam("max", max);
+			
+			Map<String, String> pathParams = new HashMap<>();
+			pathParams.put("role-name", role);
+			
+			String finalUrl = uriComponentsBuilder.buildAndExpand(pathParams).toString();
+			
+			logger.info("Fetching users for role: {}, first: {}, max: {}", role, first, max);
+			
+			ResponseEntity<String> response = keycloakRestTemplate.exchange(finalUrl, HttpMethod.GET, entity, String.class);
+			
+			if(response.getBody() != null) {
+				JsonNode node = objectMapper.readTree(response.getBody());
+				List<OfficerDetailDTO> pageUsers = mapUsersToUserDetailDto(node, role);
+				
+				logger.info("Retrieved {} user for role: {} (page starting at {})", pageUsers.size(), role, first);
+				
+				if(pageUsers.isEmpty()) {
+					hasMore =false;
+				} else {
+					allUsers.addAll(pageUsers);
+					first += max;
+					
+					if(pageUsers.size() < max) {
+						hasMore = false;
+					}
+				}
+			} else {
+				hasMore = false;
+			}
+			
+		}
+		
+		logger.info("Total users fetched for role {}: {}", role, allUsers.size());
+		return allUsers;
+	}
+	
+	private void writeOfficerDetailMapToFile() {
+		try {
+			ObjectMapper mapper = new ObjectMapper();
+			mapper.writerWithDefaultPrettyPrinter().writeValue(new File("Officer-detail-map.json"),officerDetailMap);
+			logger.info("officer detail map written to Officer-detail-map.json");
+			
+		} catch (Exception e){
+			logger.error("Error occured while writing officer map to file");		}
 	}
 	
 	private List<OfficerDetailDTO> mapUsersToUserDetailDto(JsonNode node, String roleName) {
@@ -1341,31 +2070,82 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 		return officerDetailDTOs;
 	}
-	
+
 	private void populateMapsForDisOfficers() {
 		List<OfficerDetailDTO> userDetails = officerDetailMap.get(CommonConstants.MVS_DISTRICT_OFFICER_ROLE);
 
+		if (userDetails == null || userDetails.isEmpty()) {
+			logger.warn("No District Officers found");
+			return;
+		}
+
+		logger.info("Found {} District Officers", userDetails.size());
+
 		userDetails.forEach(u -> {
 			Map<String, String> attributes = u.getAttributes();
-			String district = attributes.get("district");
-
-			if (district != null) {
-				districtOfficerMap.computeIfAbsent(district, k -> new ArrayList<>()).add(u);
-				districtOfficerAssignment.putIfAbsent(district, u.getUserId());
+			if (attributes == null) {
+				logger.info("attributes map is null for user: {}", u.getUserId());
+				return;
 			}
-			else {
-                logger.error("District not available for the user: {}", u.getUserId());
+
+			logger.info("User attributes for {}: {}", u.getUserId(), attributes);
+
+			String districtRaw = attributes.get("district");
+			String countyRaw = attributes.get("county");
+			logger.info("District raw value for user {}: {}", u.getUserId(), districtRaw);
+			logger.info("County raw value for user {}: {}", u.getUserId(), countyRaw);
+
+			if (districtRaw != null) {
+				String[] districts = districtRaw.split(",");
+				for (String district : districts) {
+					district = district.trim();
+					if (!district.isEmpty()) {
+						logger.info("Mapping district: {} to user: {}", district, u.getUserId());
+						districtOfficerMap.computeIfAbsent(district, k -> new ArrayList<>()).add(u);
+						districtOfficerAssignment.putIfAbsent(district, u.getUserId());
+					}
+				}
+			} else {
+				logger.error("District not available for the user: {}", u.getUserId());
+			}
+
+			if (countyRaw != null) {
+				String[] counties = countyRaw.split(",");
+				for (String county : counties) {
+					county = county.trim();
+					if (!county.isEmpty()) {
+						logger.info("Mapping county: {} to user: {}", county, u.getUserId());
+						districtOfficerMap.computeIfAbsent(county, k -> new ArrayList<>()).add(u);
+						districtOfficerAssignment.putIfAbsent(county, u.getUserId());
+					}
+				}
 			}
 		});
 	}
-	
+
 	private void populateMapsForInternationalOfficers() {
 		List<OfficerDetailDTO> userDetails = officerDetailMap.get(CommonConstants.MVS_INTERNATIONAL_OFFICER);
-
+		
+		if (userDetails == null || userDetails.isEmpty()) {
+	        logger.warn("No International Officers found");
+	        return;
+	    }
+	    
+	    logger.info("Found {} International Officers", userDetails.size());
+		
 		userDetails.forEach(u -> {
 			Map<String, String> attributes = u.getAttributes();
+			
+			if(attributes == null) {
+				logger.info("attributes map is null for user: {}", u.getUserId());
+				return;
+			}
+			
+			logger.info("User attributes for {}: {}",u.getUserId(), attributes);
+			
 			String region = attributes.get("region");
-
+			logger.info("Region value for user {}: {}",u.getUserId(), region);
+			
 			if (region != null) {
 				internationalOfficerMap.computeIfAbsent(region, k -> new ArrayList<>()).add(u);
 				internationalOfficerAssignment.putIfAbsent(region, u.getUserId());
@@ -1388,14 +2168,23 @@ public class ApplicationServiceImpl implements ApplicationService {
 	    
 	    userDetails.forEach(u -> {
 	        Map<String, String> attributes = u.getAttributes();
-	        String district = attributes.get("district");
 	        
-	        if (district != null) {
-	            seniorRegistrationOfficerMap.computeIfAbsent(district, k -> new ArrayList<>()).add(u);
-	            seniorRegistrationOfficerAssignment.putIfAbsent(district, u.getUserId());
-	            logger.info("Added Senior Registration Officer {} for district {}", u.getUserId(), district);
+	        if(attributes == null) {
+				logger.info("attributes map is null for user: {}", u.getUserId());
+				return;
+			}
+			
+			logger.info("User attributes for {}: {}",u.getUserId(), attributes);
+	        
+	        String region = attributes.get("region");
+	        logger.info("Region value for user {}: {}",u.getUserId(), region);
+	        
+	        if (region != null) {
+	            seniorRegistrationOfficerMap.computeIfAbsent(region, k -> new ArrayList<>()).add(u);
+	            seniorRegistrationOfficerAssignment.putIfAbsent(region, u.getUserId());
+	            logger.info("Added Senior Registration Officer {} for region {}", u.getUserId(), region);
 	        } else {
-	            logger.error("District not available for the Senior Registration Officer: {}", u.getUserId());
+	            logger.error("Region not available for the Senior Registration Officer: {}", u.getUserId());
 	        }
 	    });
 	}
@@ -1621,13 +2410,48 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 	    return document;
 	}
-
-	@Scheduled(cron = "${manual.verification.officer.reassignment.cron.expression:0 0 0 * * ?}")
-	public void officerReassignment() {
+	
+	/*
+	 * Scheduled jobs are intentionally disabled in standard pods.
+	 * These jobs run in a separate dedicated scheduler pod to ensure
+	 * single-instance execution and avoid concurrent processing in
+	 * a multi-pod deployment.
+	 */
+	
+	//@Scheduled(cron = "${manual.verification.officer.reassignment.cron.expression:0 0 0 * * ?}")
+	public void executeScheduledJobs() {
+		logger.info("Started scheduled jobs");
+		
+		//job1 the officer reassignment job
+		try {
+			officerReassignment();
+		} catch (Exception e) {
+			logger.error("Error in officer reassignment job: {}", e.getMessage(), e);
+		}
+		
+		//job2 expired interview date job
+		try {
+			dropExpiredInterviewApplications();
+		} catch (Exception e) {
+			logger.error("Error in expired interview applicaions job: {}", e.getMessage(), e);
+		}
+		
+		logger.info("Completed all scheduled jobs");
+	}
+	
+	private void officerReassignment() {
 		logger.info("Checking applications for re-assignment");
 
 		LocalDateTime dateThreshold = LocalDateTime.now().minusDays(reassignmentDays);
-		List<OfficerDetailDTO> officers = officerDetailMap.get(CommonConstants.MVS_OFFICER_ROLE);
+		List<String> requiredRoles = Arrays.asList(CommonConstants.MVS_OFFICER_ROLE, CommonConstants.MVS_SUPERVISOR_ROLE);
+		
+		List<OfficerDetailDTO> officers = requiredRoles
+											.stream()
+											.map(officerDetailMap::get)
+											.filter(Objects::nonNull)
+											.flatMap(List::stream)
+											.collect(Collectors.toList());
+											
 		List<MVSApplication> applications = mVSApplicationRepo.findRecordsOlderThanXDays(dateThreshold);
 
 		Map<OfficerDetailDTO, Integer> prevOfficerInfo = new HashMap<>();
@@ -1645,13 +2469,36 @@ public class ApplicationServiceImpl implements ApplicationService {
 											.orElse(null);
 			prevOfficerInfo.merge(prevOfficer, 1, Integer::sum);
 
-			OfficerAssignment officerAssignment = officerAssignmentRepo.findByUserRole(CommonConstants.MVS_OFFICER_ROLE);
-			OfficerDetailDTO selectedOfficer = fetchOfficerForAssignment(CommonConstants.MVS_OFFICER_ROLE, officerAssignment, null, null);
-
-			if (selectedOfficer.getUserId().equals(application.getAssignedOfficerId())) {
-				int currentIndex = officers.indexOf(selectedOfficer);
-				selectedOfficer = officers.get((currentIndex + 1) % officers.size());
-				officerAssignment.setUserId(selectedOfficer.getUserId());
+			OfficerAssignment officerAssignment = officerAssignmentRepo.findByUserRole(application.getAssignedOfficerRole());
+			OfficerDetailDTO selectedOfficer = fetchOfficerForAssignment(application.getAssignedOfficerRole(), officerAssignment, null, null, null);
+			
+			if(selectedOfficer.getUserId().equals(application.getAssignedOfficerId())) {
+				//filtering the officers with same role as the application requires
+				String roleNeeded = application.getAssignedOfficerRole();
+				List<OfficerDetailDTO> sameRoleOfficers = officers.stream()
+															.filter(o -> roleNeeded.equals(o.getUserRole()))
+															.collect(Collectors.toList());
+				
+				int currentIndex = -1;
+				
+				for(int i = 0; i < sameRoleOfficers.size(); i++) {
+					if(sameRoleOfficers.get(i).getUserId().equals(selectedOfficer.getUserId())) {
+						currentIndex = i;
+						break;
+					}
+				}
+				
+				if(currentIndex != -1 && !sameRoleOfficers.isEmpty()) {
+					int nextIndex = (currentIndex + 1) % sameRoleOfficers.size();
+					selectedOfficer = sameRoleOfficers.get(nextIndex);
+					officerAssignment.setUserId(selectedOfficer.getUserId());
+				}
+				
+				if(currentIndex == -1 && !sameRoleOfficers.isEmpty()) {
+					//FallBack : assign to the first officer with same role
+					selectedOfficer = sameRoleOfficers.get(0);
+					officerAssignment.setUserId(selectedOfficer.getUserId());
+				}
 			}
 
 			application.setAssignedOfficerId(selectedOfficer.getUserId());
@@ -1707,5 +2554,470 @@ public class ApplicationServiceImpl implements ApplicationService {
 			logger.warn("Email Id not available for the new officer of reassignment");
 		}
 	}
+	
+	public void dropExpiredInterviewApplications() {
+		logger.info("Checking for expired interview applications");
+		
+		LocalDateTime expiryThreshold = LocalDateTime.now().minusDays(interviewValidDays);
+		
+		List<MVSApplication> expiredApplications = mVSApplicationRepo.findInterviewExpiredApplications(StageCode.INTERVIEW_SCHEDULED.getStage(), expiryThreshold);
+		
+		logger.info("Found {} applications with expired interview dates", expiredApplications.size());
+		
+		for(MVSApplication application : expiredApplications) {
+			logger.info("Processing expired interview application: {}", application.getRegId());
+			
+			MVSApplicationHistory applicationHistory = getAppHistoryEntity(application);
+			mVSApplicationHistoryRepo.save(applicationHistory);
+			
+			rejectApplication(application, "Application rejected due to expired interview date", "EXPIRED_INTERVIEW");
+			
+			logger.info("Application {} rejected due to expired interview date", application.getRegId());
+			
+		}
+		
+		logger.info("Completed processing applications with expired interview dates");;
+	}
+	
+	@Transactional(readOnly = true)
+	public DistrictOfficeResponseDTO getDistrictOfficeByName (String districtName) {
+		
+		if(districtName == null || districtName.trim().isEmpty()) {
+			throw new RequestException(ErrorCode.INVALID_REQUEST.getErrorCode(), ErrorCode.INVALID_REQUEST.getErrorMessage());
+		}
+		
+		Optional<DistrictOffice> districtOfficeOpt = districtOfficeRepository.findByDistrictNameIgnoreCase(districtName.trim());
+		
+		if(!districtOfficeOpt.isPresent()) {
+			throw new RequestException(ErrorCode.DATA_NOT_FOUND.getErrorCode(), ErrorCode.DATA_NOT_FOUND.getErrorMessage());
+		}
+		
+		DistrictOffice districtOffice = districtOfficeOpt.get();
+		
+		DistrictOfficeResponseDTO response = new DistrictOfficeResponseDTO();
+		response.setDistrictOfficeCode(districtOffice.getDistrictOfficeCode());
+		response.setDistrictOfficeName(districtOffice.getDistrictOfficeName());
+		
+		return response;
+	}
+	
+	
+	@Transactional(readOnly = true)
+	public List<DistrictOfficeResponseDTO> getDistrictOfficeByNames (List<String> names) {
+		List<DistrictOfficeResponseDTO> result = new ArrayList<>();
+		
+		for(String name : names) {
+			if(name == null || name.trim().isEmpty()) {
+				continue;
+			}
+
+			try {
+				Optional<DistrictOffice> districtOfficeOpt = districtOfficeRepository.findByDistrictNameIgnoreCase(name.trim());
+				if(districtOfficeOpt.isPresent()) {
+					DistrictOffice districtOffice = districtOfficeOpt.get();
+					DistrictOfficeResponseDTO dto = new DistrictOfficeResponseDTO();
+					dto.setDistrictOfficeCode(districtOffice.getDistrictOfficeCode());
+	                dto.setDistrictOfficeName(districtOffice.getDistrictOfficeName());
+	                result.add(dto);
+				} else {
+					logger.warn("No district office found for name: {}", name);
+				}
+			} catch(Exception e) {
+				logger.error("Error fetching district office for name: {}, error: {}", name, e.getMessage());
+			}
+		}
+		
+		return result;
+	}
+
+	protected OfficerDetailDTO findOfficerByUserId(String userId) {
+	    // Search in all role maps
+	    for (Map.Entry<String, List<OfficerDetailDTO>> entry : officerDetailMap.entrySet()) {
+	        for (OfficerDetailDTO officer : entry.getValue()) {
+	            if (userId.equals(officer.getUserId())) {
+	                return officer;
+	            }
+	        }
+	    }
+	    return null;
+	}
+	
+	protected String extractDistrictName(String districtValue) {
+	    // Remove anything in parentheses and trim
+	    int parenthesesIndex = districtValue.indexOf('(');
+	    if (parenthesesIndex != -1) {
+	        return districtValue.substring(0, parenthesesIndex).trim();
+	    }
+	    return districtValue.trim();
+	}
+
+	@Override
+	public ConfigResponseDTO getApplicationConfig() {
+		ConfigResponseDTO response = new ConfigResponseDTO();
+		response.setAgeGroupRanges(getAgeGroupRanges());
+		response.setDistrictList(getAllDistrictNames());
+		response.setESCALATION_CATEGORIES(CommonConstants.ESCALATION_CATEGORIES);
+		response.setREJECTION_CATEGORIES(CommonConstants.REJECTION_CATEGORIES);
+		return response;
+	}
+
+	public List<AgeGroupRangeDTO> getAgeGroupRanges() {
+		List<AgeGroupRangeDTO> ageGroupRangeDTO = new ArrayList<>();
+		for (Map.Entry<String, String> entry : ageGroupRanges.entrySet()) {
+			ageGroupRangeDTO.add(new AgeGroupRangeDTO(entry.getKey(), entry.getValue()));
+		}
+		return ageGroupRangeDTO;
+	}
+	
+	private List<String> getAllDistrictNames() {
+		return districtOfficeRepository.findAllDistrictNames();
+	}
+	
+	public DemographicDetailsDTO.Identity fetchMatchedRegIdDemographics (String registrationId) {
+		logger.info("Fetching the demographic details for the matched regId : {}", registrationId);
+		
+		DemographicDetailsDTO demoDetails = getDemographicDetailByRegistartionId(registrationId);
+		
+		if(demoDetails == null || demoDetails.getIdentity() == null) {
+			throw new RequestException("IDENTITY_NOT_FOUND", "Demographic Identity not found for registartion Id" 
+					+ registrationId);
+		}
+		
+		DemographicDetailsDTO.Identity identity = demoDetails.getIdentity();
+//		MatchedRegIdDTO matched = new MatchedRegIdDTO();
+//		matched.setGivenName(getFirstValue(identity.getGivenName()));
+//		matched.setSurname(getFirstValue(identity.getSurname()));
+//		matched.setGender(getFirstValue(identity.getGender()));
+//		matched.setDateOfBirth(identity.getDateOfBirth());
+//		matched.setPhone(identity.getPhone());
+//		matched.setEmail(identity.getEmail());
+		
+		return identity;
+		
+	}
+	
+	private DemographicDetailsDTO getDemographicDetailByRegistartionId(String registrationId) {
+		logger.info("Fetching demographic details from idRepo for regId {}",registrationId);
+		
+		String url =idRepoUrl + registrationId;
+		
+		HttpHeaders headers = new HttpHeaders();
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		HttpEntity<String> entity = new HttpEntity<>(null, headers);
+		
+		try {
+			ResponseEntity<ResponseWrapper<DemographicDetailsDTO>> responseEntity = restTemplate.exchange(
+					url, HttpMethod.GET, entity,
+					new ParameterizedTypeReference<ResponseWrapper<DemographicDetailsDTO>>() {
+					});
+			
+			if (responseEntity.getBody() == null) {
+				logger.error("Failed to get details from idrepo. Status Code : {}", responseEntity.getStatusCodeValue());
+				throw new RequestException(ErrorCode.IDREPO_FETCH_FAILED.getErrorCode(),
+						ErrorCode.IDREPO_FETCH_FAILED.getErrorMessage() + "with status code : "
+						+responseEntity.getStatusCodeValue());
+			}
+			
+			ResponseWrapper<DemographicDetailsDTO> responseWrapper = responseEntity.getBody();
+			
+			if(responseWrapper.getErrors() != null && !responseWrapper.getErrors().isEmpty()) {
+				logger.error("Id repo fetch failed for registration id {} : {}", registrationId,
+						responseWrapper.getErrors().get(0));
+				throw new RequestException(ErrorCode.INVALID_IDREPO_RESPONSE.getErrorCode(),
+						ErrorCode.INVALID_IDREPO_RESPONSE.getErrorMessage() + "with error : " +
+						responseWrapper.getErrors().get(0));
+			}
+			
+			return responseWrapper.getResponse();
+		} catch(RestClientException e) {
+			logger.error("Failed to get ersponse from Id repo : {}", e);
+			throw new RequestException(ErrorCode.IDREPO_FETCH_FAILED.getErrorCode(),
+					ErrorCode.IDREPO_FETCH_FAILED.getErrorMessage() + "with error : "
+					+ e.getMessage());
+		}
+	}
+	
+	private String getFirstValue(List<DemographicDetailsDTO.LanguageValue> list) {
+		return (list != null && !list.isEmpty())?list.get(0).getValue() : null;
+	}
+	
+	public String getAssignedOfficerById(String application){
+		String response;
+		if (application == null || application.trim().isEmpty()) {
+	        throw new IllegalArgumentException("Application ID cannot be null or empty");
+	    }
+		MVSApplication record = mVSApplicationRepo.getApplicationById(application);
+		if (record == null) {
+	        throw new ApplicationNotFoundException("Application not found: " + application);
+	    }
+		if(record.getStage().equalsIgnoreCase(CommonConstants.APPROVED)){
+			response = "Application is already approved by the officer.";
+			
+		} else if (record.getStage().equalsIgnoreCase(CommonConstants.REJECTED)) {
+			response = "Application is rejected by the officer";
+		}
+		else{
+			response = String.format("Application %s assigned to officer: %s", 
+                    application, record.getAssignedOfficerId());
+		}
+		return response;
+	}
+	@Override
+	public StatusResponseDTO updateDemographics(String applicationId,  Map<String,Object> modifyDetails) {
+		logger.info("Modifying the demographic detail for Id: {}", applicationId);
+
+		MVSApplication application = getApplicationById(applicationId);
+		Map<String,Object>demographicDetails= (Map<String, Object>) modifyDetails.get("request");
+
+		Map<String, String> stringFields = demographicDetails.entrySet().stream()
+				.filter(e -> e.getValue() != null)
+				.collect(Collectors.toMap(
+						Map.Entry::getKey,
+						e -> {
+							Object val = e.getValue();
+							if (val instanceof List) {
+								List list = (List) val;
+								if (!list.isEmpty() && list.get(0) instanceof Map) {
+									Map first = (Map) list.get(0);
+									Object value = first.get("value");
+									return value != null ? value.toString() : "";
+								}
+							}
+							return val.toString();
+						}
+				));
+
+		if (application.getAssignedOfficerRole().equals(CommonConstants.MVS_MANAGER)) {
+			uploadToPacketManagerfordemographic(application, demographicDetails);
+
+			application.setUpdatedBy(UserDetailUtil.getLoggedInUserId());
+			application.setUpdatedTimes(LocalDateTime.now());
+
+			String dateOfBirth = stringFields.get("dateOfBirth");
+			String givenName = stringFields.get("givenName");
+			String surname = stringFields.get("surname");
+
+			if (dateOfBirth != null && !dateOfBirth.isEmpty()) {
+				DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+				LocalDate DateOfBirth = LocalDate.parse(dateOfBirth, formatter);
+				application.setDateOfBirth(DateOfBirth.atStartOfDay());
+			}
+
+			if (givenName != null && !givenName.isEmpty()) {
+				application.setGivenName(givenName);
+			}
+
+			if (surname != null && !surname.isEmpty()) {
+				application.setSurname(surname);
+			}
+			mVSApplicationRepo.save(application);
+
+		} else {
+			logger.error("{} not allowed to upload documents", application.getAssignedOfficerRole());
+			throw new RequestException(ErrorCode.DEMOGRAPHIC_MODIFY_NOT_ALLOWED.getErrorCode(),
+					String.format(ErrorCode.DEMOGRAPHIC_MODIFY_NOT_ALLOWED.getErrorMessage(), application.getAssignedOfficerRole()));
+		}
+
+		StatusResponseDTO response = new StatusResponseDTO();
+		response.setStatus("Success");
+		return response;
+	}
+
+
+	private void uploadToPacketManagerfordemographic(MVSApplication application, Map<String,Object> demographicDetails) {
+		ObjectMapper mapper = new ObjectMapper();
+		Map<String, String> stringFields = demographicDetails.entrySet().stream()
+				.filter(e -> e.getValue() != null)
+				.collect(Collectors.toMap(
+						Map.Entry::getKey,
+						e -> {
+							try {
+								return mapper.writeValueAsString(e.getValue());
+							} catch (Exception ex) {
+								throw new RuntimeException("Failed to serialize value for key: " + e.getKey(), ex);
+							}
+						}
+				));
+
+		logger.info("updated the demographic detail: {}", demographicDetails);
+		logger.info("updated the demographic detail to string : {}", stringFields);
+
+		PacketDto packetDto = new PacketDto();
+		packetDto.setId(application.getRegId());
+		packetDto.setSource(application.getSource());
+		packetDto.setProcess(demographicModificationProcess);
+		packetDto.setRefId(application.getRefId());
+		packetDto.setSchemaVersion(application.getSchemaVersion());
+		packetDto.setSchemaJson(getSchemaJson(application.getSchemaVersion()));
+		List<Map<String, String>> audits = new ArrayList<>();
+		Map<String, String> audit = new HashMap<>();
+		audit.put("id", application.getRegId());
+		audits.add(audit);
+		packetDto.setAudits(audits);
+
+		packetDto.setFields(stringFields);
+
+		RequestWrapper<PacketDto> request = new RequestWrapper<>();
+		request.setId(PACKET_MANAGER_ID);
+		request.setVersion(PACKET_MANAGER_VERSION);
+		request.setRequesttime(DateUtils.getUTCCurrentDateTime());
+		request.setRequest(packetDto);
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		HttpEntity<RequestWrapper<PacketDto>> httpEntity = new HttpEntity<>(request, headers);
+		try {
+			IDSchemaValidator.validate(stringFields, Double.parseDouble(application.getSchemaVersion()), getSchemaJson(application.getSchemaVersion()));
+
+			try {
+				ResponseEntity<ResponseWrapper<List<PacketInfo>>> responseEntity = restTemplate.exchange(
+						createPacketUrl,
+						HttpMethod.PUT,
+						httpEntity,
+						new ParameterizedTypeReference<ResponseWrapper<List<PacketInfo>>>() {
+						}
+				);
+
+				if (responseEntity.getBody() == null) {
+					logger.error("Failed to upload Demographic-Details. Status code: " + responseEntity.getStatusCodeValue());
+					throw new RequestException(ErrorCode.PACKET_MANAGER_UPLOAD_FAILED.getErrorCode(),
+							ErrorCode.PACKET_MANAGER_UPLOAD_FAILED.getErrorMessage() + "with status code: " + responseEntity.getStatusCodeValue());
+				}
+
+				ResponseWrapper<List<PacketInfo>> responseWrapper = responseEntity.getBody();
+
+				if (responseWrapper.getErrors() != null && !responseWrapper.getErrors().isEmpty()) {
+					logger.error("Demographic update upload error: {}", responseWrapper.getErrors().get(0));
+					throw new RequestException(ErrorCode.INVALID_PACKET_MANAGER_RESPONSE.getErrorCode(),
+							ErrorCode.INVALID_PACKET_MANAGER_RESPONSE.getErrorMessage() + "with error: " + responseWrapper.getErrors().get(0));
+				}
+
+				logger.info("Demographic Modifieded successfully");
+			} catch (RestClientException e) {
+				logger.error("Failed to upload packet to Packet Manager, {}", e);
+				throw new RequestException(ErrorCode.PACKET_MANAGER_UPLOAD_FAILED.getErrorCode(),
+						ErrorCode.PACKET_MANAGER_UPLOAD_FAILED.getErrorMessage() + "with error: " + e.getMessage());
+			}
+		} catch (ValidationException ve) {
+			// Validation failed, REST call will NOT execute
+			System.out.println("Validation failed: " + ve.getMessage());
+			ve.getAllMessages().forEach(System.out::println);
+			throw ve; // ✅ rethrow to propagate the failure
+		} catch (Exception ex) {
+			// Any other exceptions
+			ex.printStackTrace();
+			throw new RuntimeException("Unexpected error during demographic update", ex); // ✅ rethrow
+		}
+
+	}
+	
+	private PacketInfoRequestDTO buildPacketInfoRequest(String packetId) {
+	    PacketInfoRequestDTO request = new PacketInfoRequestDTO();
+	    request.setId(PACKET_MANAGER_ID);
+	    request.setVersion(PACKET_MANAGER_VERSION);
+	    request.setRequesttime(DateUtils.getUTCCurrentDateTime());
+	    request.setMetadata(new HashMap<>());
+
+	    PacketInfoRequestDTO.PacketInfoRequest packetRequest = new PacketInfoRequestDTO.PacketInfoRequest();
+	    packetRequest.setId(packetId);
+	    request.setRequest(packetRequest);
+
+	    return request;
+	}
+
+	@Override
+	public PacketInfoResponseDTO getPacketInfo(String packetId) {
+	    logger.info("Fetching packet info for packet ID: {}", packetId);
+
+	    try {
+	        PacketInfoRequestDTO requestDto = buildPacketInfoRequest(packetId);
+
+	        HttpHeaders headers = new HttpHeaders();
+	        headers.setContentType(MediaType.APPLICATION_JSON);
+	        HttpEntity<PacketInfoRequestDTO> httpEntity = new HttpEntity<>(requestDto, headers);
+
+	        ResponseEntity<PacketInfoResponseDTO> responseEntity = restTemplate.exchange(
+	            packetManagerInfoUrl,
+	            HttpMethod.POST,
+	            httpEntity,
+	            PacketInfoResponseDTO.class
+	        );
+
+	        if (responseEntity.getBody() == null) {
+	            logger.error("Failed to fetch packet info. Status code: {}", responseEntity.getStatusCodeValue());
+	            throw new RequestException(
+	                ErrorCode.PACKET_MANAGER_FETCH_FAILED.getErrorCode(),
+	                "Failed to fetch packet info with status code: " + responseEntity.getStatusCodeValue()
+	            );
+	        }
+
+	        PacketInfoResponseDTO response = responseEntity.getBody();
+
+	        if (response.getErrors() != null && !response.getErrors().isEmpty()) {
+	            logger.error("Packet manager error: {}", response.getErrors());
+	            throw new RequestException(
+	                ErrorCode.INVALID_PACKET_MANAGER_RESPONSE.getErrorCode(),
+	                "Packet manager error: " + response.getErrors().get(0)
+	            );
+	        }
+
+	        logger.info("Successfully fetched packet info for packet ID: {}", packetId);
+	        return response;
+
+	    } catch (RestClientException e) {
+	        logger.error("Network error fetching packet info: {}", e.getMessage());
+	        throw new RequestException(
+	            ErrorCode.PACKET_MANAGER_FETCH_FAILED.getErrorCode(),
+	            "Failed to fetch packet info: " + e.getMessage()
+	        );
+	    }
+	}
+	
+	@Override
+	public DocumentResponseDTO fetchDocumentsForPacket(String packetId) {
+	    logger.info("Fetching documents for packet ID: {}", packetId);
+
+	    PacketInfoResponseDTO packetInfo = getPacketInfo(packetId);
+
+	    if (packetInfo.getResponse() == null || packetInfo.getResponse().getInfo() == null) {
+	        logger.warn("No packet info available for packet ID: {}", packetId);
+	        throw new RequestException(
+	            ErrorCode.PACKET_INFO_NOT_FOUND.getErrorCode(),
+	            "No packet info available for packet ID: " + packetId
+	        );
+	    }
+
+	    PacketInfoResponseDTO.PacketInfo packetInfoData = packetInfo.getResponse().getInfo().get(0);
+	    String source = packetInfoData.getSource();
+	    String process = packetInfoData.getProcess();
+	    List<String> demographics = packetInfoData.getDemographics();
+
+	    logger.info("Packet Info - Source: {}, Process: {}", source, process);
+
+	    List<String> configuredAttributes = Arrays.asList(documentAttributes.split(","));
+	    List<String> matchedAttributes = demographics.stream()
+	        .filter(configuredAttributes::contains)
+	        .collect(Collectors.toList());
+
+	    logger.info("Matched attributes from config: {}", matchedAttributes);
+
+	    if (matchedAttributes.isEmpty()) {
+	        logger.warn("No matching documents found for packet ID: {}", packetId);
+	        DocumentResponseDTO response = new DocumentResponseDTO();
+	        response.setDocuments(new ArrayList<>());
+	        return response;
+	    }
+
+	    DocumentRequestDTO documentRequest = new DocumentRequestDTO();
+	    documentRequest.setId(packetId);
+	    documentRequest.setSource(source);
+	    documentRequest.setProcess(process);
+	    documentRequest.setDocumentNames(matchedAttributes);
+
+	    return fetchDocument(documentRequest);
+	}
+
+	
+	
 
 }

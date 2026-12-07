@@ -2,12 +2,14 @@ package in.tf.nira.manual.verification.util;
 
 import java.util.Objects;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import in.tf.nira.manual.verification.dto.AuthUserDetails;
 
 public class UserDetailUtil {
-	
+	private static final Logger logger = LoggerFactory.getLogger(UserDetailUtil.class);
 	/**
 	 * 
 	 * @return
@@ -30,7 +32,18 @@ public class UserDetailUtil {
 	 */
 	public static String getLoggedInUserId() {
 		AuthUserDetails loggedInUser = getLoggedInUserDetails();
-		return loggedInUser != null ? loggedInUser.getUserId() : null;
+		logger.info("loggedInUser details: {}",loggedInUser);
+		if (loggedInUser != null && loggedInUser.getUserId() != null) {
+			return loggedInUser.getUserId();
+		}
+
+		if (Objects.nonNull(SecurityContextHolder.getContext())
+				&& Objects.nonNull(SecurityContextHolder.getContext().getAuthentication())) {
+			logger.info("loggedInUser details2: {}",SecurityContextHolder.getContext().getAuthentication().getName());
+			return SecurityContextHolder.getContext().getAuthentication().getName();
+		}
+
+		return null;
 	}
 	
 	public static String getLoggedInUser() {

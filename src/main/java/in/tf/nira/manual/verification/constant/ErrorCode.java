@@ -46,8 +46,13 @@ public enum ErrorCode {
 	NO_OFFICER_FOR_REGION("MVS-043", "No Officer available for region: %s"),
 	INVALID_COUNTRY_NAME("MVS-ERR-301", "Country name cannot be empty or null"),
     REGION_NOT_FOUND("MVS-ERR-302", "No region mapping found for country: %s"),
-    REGION_LOOKUP_ERROR("MVS-ERR-303", "Error occurred while looking up region for country");
-    
+    REGION_LOOKUP_ERROR("MVS-ERR-303", "Error occurred while looking up region for country"),
+	INVALID_REQUEST("MVS-ERR-303","District name cannot be null or empty"),
+	DATA_NOT_FOUND("MVS-ERR-304","District office not found for the given district"),
+	DEMOGRAPHIC_MODIFY_NOT_ALLOWED("MVS_ERR_306","%s not allowed to modify details" ),
+	PACKET_MANAGER_FETCH_FAILED("MVS-044", "Failed to fetch details from Packet Manager"),
+	PACKET_INFO_NOT_FOUND("MVS-045", "Packet Info not found from Packet Manager"),
+	USER_NOT_AUTHORIZED("MVS-ERR-305","User unauthorized to take the action");
 	/**
 	 * The error code.
 	 */
