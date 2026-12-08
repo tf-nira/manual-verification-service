@@ -2625,8 +2625,19 @@ public class ApplicationServiceImpl implements ApplicationService {
 
 	@Override
 	public ConfigResponseDTO getApplicationConfig() {
-		// prod UI keeps age groups, districts and categories hardcoded, so they are not filled here
-		return new ConfigResponseDTO();
+		// prod UI keeps age groups, districts and categories hardcoded, so only officerList is filled here
+		// this api was created for addition-features but was not shipped to prod, so using it only for officer-list as part of reassignment api
+		ConfigResponseDTO response = new ConfigResponseDTO();
+		response.setOfficerList(UserDetailUtil.hasRole(CommonConstants.MVS_ADMIN) ? getReassignableOfficers() : null);
+		return response;
+	}
+
+	private Map<String, List<OfficerDetailDTO>> getReassignableOfficers() {
+		Map<String, List<OfficerDetailDTO>> officerList = new HashMap<>();
+		for (String role : REASSIGNABLE_ROLES) {
+			officerList.put(role, officerDetailMap.getOrDefault(role, Collections.emptyList()));
+		}
+		return officerList;
 	}
 
 }
