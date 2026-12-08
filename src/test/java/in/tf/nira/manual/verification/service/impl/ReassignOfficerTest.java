@@ -2,6 +2,7 @@ package in.tf.nira.manual.verification.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -141,7 +142,50 @@ class ReassignOfficerTest {
 				request("R1", "MVS_OFFICER", "o2-name"));
 	}
 
-	// ---------- get-config ----------
+	// ---------- get-config officer list ----------
+
+	@Test
+	void configOfficerListHasOnlyReassignableRolesWithFullDetails() {
+		OfficerDetailDTO jane = officer("o3", "MVS_OFFICER");
+		jane.setUserName("Jane ");
+		jane.setEmail("jane@example.com");
+		jane.setAttributes(Map.of("district", "Kampala"));
+		officerMap().put("MVS_OFFICER", List.of(jane));
+		officerMap().put("MVS_DISTRICT_OFFICER", List.of(officer("d1", "MVS_DISTRICT_OFFICER")));
+
+		Map<String, List<OfficerDetailDTO>> list = ReflectionTestUtils.invokeMethod(service, "getReassignableOfficers");
+
+		assertEquals(java.util.Set.of("MVS_OFFICER", "MVS_SUPERVISOR", "MVS_LEGAL_OFFICER"), list.keySet());
+		OfficerDetailDTO sent = list.get("MVS_OFFICER").get(0);
+		assertEquals("o3", sent.getUserId());
+		assertEquals("Jane ", sent.getUserName());
+		assertEquals("MVS_OFFICER", sent.getUserRole());
+		assertEquals("jane@example.com", sent.getEmail());
+		assertEquals(Map.of("district", "Kampala"), sent.getAttributes());
+		assertEquals(2, list.get("MVS_SUPERVISOR").size());
+		assertEquals(0, list.get("MVS_LEGAL_OFFICER").size());
+	}
+
+	@Test
+	void configOfficerListOnlyForMvsAdminAndOtherFieldsNull() {
+		try {
+			loginWithRoles("MVS_ADMIN");
+			ConfigResponseDTO config = service.getApplicationConfig();
+			assertEquals(2, config.getOfficerList().get("MVS_SUPERVISOR").size());
+			assertNull(config.getAgeGroupRanges());
+			assertNull(config.getDistrictList());
+			assertNull(config.getESCALATION_CATEGORIES());
+			assertNull(config.getREJECTION_CATEGORIES());
+
+			loginWithRoles("MVS_OFFICER", "MVS_SUPERVISOR");
+			assertNull(service.getApplicationConfig().getOfficerList());
+
+			org.springframework.security.core.context.SecurityContextHolder.clearContext();
+			assertNull(service.getApplicationConfig().getOfficerList());
+		} finally {
+			org.springframework.security.core.context.SecurityContextHolder.clearContext();
+		}
+	}
 
 	@Test
 	void configControllerWrapsResponseAndMapsUnexpectedError() {
@@ -155,6 +199,15 @@ class ReassignOfficerTest {
 		when(mockService.getApplicationConfig()).thenThrow(new IllegalStateException());
 		RequestException ex = assertThrows(RequestException.class, () -> controller(mockService).getApplicationConfig());
 		assertEquals("MVS-038", ex.getErrors().get(0).getErrorCode());
+	}
+
+	private static void loginWithRoles(String... roles) {
+		List<org.springframework.security.core.authority.SimpleGrantedAuthority> authorities = new java.util.ArrayList<>();
+		for (String role : roles) {
+			authorities.add(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_" + role));
+		}
+		org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(
+				new org.springframework.security.authentication.UsernamePasswordAuthenticationToken("user", null, authorities));
 	}
 
 	// ---------- required failure messages ----------
