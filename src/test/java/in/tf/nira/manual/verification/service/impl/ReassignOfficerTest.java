@@ -24,6 +24,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import in.tf.nira.manual.verification.constant.CommonConstants;
 import in.tf.nira.manual.verification.constant.StageCode;
 import in.tf.nira.manual.verification.controller.ApplicationController;
+import in.tf.nira.manual.verification.dto.ConfigResponseDTO;
 import in.tf.nira.manual.verification.dto.OfficerDetailDTO;
 import in.tf.nira.manual.verification.dto.OfficerReassignmentRequestDTO;
 import in.tf.nira.manual.verification.dto.OfficerReassignmentResponseDTO;
@@ -228,6 +229,20 @@ class ReassignOfficerTest {
 				() -> controller(mockService).reassignOfficer(wrap(request("R1", "MVS_OFFICER", "o2"))));
 		assertEquals("MVS-053", ex.getErrors().get(0).getErrorCode());
 		assertEquals("Reassignment failed due to an unexpected error. Please try after sometime.", ex.getErrors().get(0).getMessage());
+	}
+
+	@Test
+	void configControllerWrapsResponseAndMapsUnexpectedError() {
+		ApplicationService mockService = mock(ApplicationService.class);
+		ConfigResponseDTO config = new ConfigResponseDTO();
+		when(mockService.getApplicationConfig()).thenReturn(config);
+		ResponseWrapper<ConfigResponseDTO> res = controller(mockService).getApplicationConfig();
+		assertSame(config, res.getResponse());
+		assertEquals(CommonConstants.GET_CONFIG_ID, res.getId());
+
+		when(mockService.getApplicationConfig()).thenThrow(new IllegalStateException());
+		RequestException ex = assertThrows(RequestException.class, () -> controller(mockService).getApplicationConfig());
+		assertEquals("MVS-038", ex.getErrors().get(0).getErrorCode());
 	}
 
 	// ---------- helpers ----------

@@ -2614,5 +2614,11 @@ public class ApplicationServiceImpl implements ApplicationService {
 		}
 		return value.trim();
 	}
-	
+
+	@Override
+	public ConfigResponseDTO getApplicationConfig() {
+		// prod UI keeps age groups, districts and categories hardcoded, so they are not filled here
+		return new ConfigResponseDTO();
+	}
+
 }

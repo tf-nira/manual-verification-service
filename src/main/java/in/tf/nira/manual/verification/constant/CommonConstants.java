@@ -32,6 +32,7 @@ public class CommonConstants {
 	public static final String SCHEDULE_APP_ID = "tf.nira.app.schedule";
 	public static final String UPLOAD_APP_ID = "tf.nira.app.upload";
 	public static final String REASSIGN_OFFICER_ID = "tf.nira.app.reassign.officer";
+	public static final String GET_CONFIG_ID = "tf.nira.config.get";
 	public static final String REASSIGNED_STATUS = "REASSIGNED";
 	public static final String REASSIGNED_MESSAGE = "Application reassigned successfully.";
 	public static final String GET_NIN_DEMOGRAPHIC = "tf.nira.app.get.demographic";
