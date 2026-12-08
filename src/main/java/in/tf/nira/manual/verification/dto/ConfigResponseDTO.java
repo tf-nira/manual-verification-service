@@ -12,5 +12,6 @@ public class ConfigResponseDTO {
     private List<String> districtList;
     private Map<String, String[]> ESCALATION_CATEGORIES;
     private Map<String, String[]> REJECTION_CATEGORIES;
+    private Map<String, List<OfficerDetailDTO>> officerList;
 
 }
