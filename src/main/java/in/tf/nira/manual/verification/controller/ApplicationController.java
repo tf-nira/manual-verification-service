@@ -341,4 +341,26 @@ public class ApplicationController {
 		}
 		return responseWrapper;
 	}
+
+	@GetMapping("/get-config")
+	@ApiResponses(value = { @ApiResponse(responseCode = "200", description = "OK"),
+			@ApiResponse(responseCode = "201", description = "Created", content = @Content(schema = @Schema(hidden = true))),
+			@ApiResponse(responseCode = "401", description = "Unauthorized", content = @Content(schema = @Schema(hidden = true))),
+			@ApiResponse(responseCode = "403", description = "Forbidden", content = @Content(schema = @Schema(hidden = true))),
+			@ApiResponse(responseCode = "404", description = "Not Found", content = @Content(schema = @Schema(hidden = true))) })
+	public ResponseWrapper<ConfigResponseDTO> getApplicationConfig () {
+		ResponseWrapper<ConfigResponseDTO> responseWrapper = new ResponseWrapper<ConfigResponseDTO>();
+		responseWrapper.setId(CommonConstants.GET_CONFIG_ID);
+		responseWrapper.setVersion(CommonConstants.VERSION);
+		try {
+			responseWrapper.setResponse(applicationService.getApplicationConfig());
+		} catch (RequestException ex) {
+			throw ex;
+		} catch (Exception e) {
+			logger.error("Unexpected error while fetching config", e);
+			throw new RequestException(ErrorCode.UNKNOWN_ERROR.getErrorCode(),
+					ErrorCode.UNKNOWN_ERROR.getErrorMessage());
+		}
+		return responseWrapper;
+	}
 }
