@@ -73,7 +73,7 @@ class ReassignOfficerTest {
 	@Test
 	void successReassignsWithinSameRoleAndKeepsStage() {
 		LocalDateTime before = LocalDateTime.now();
-		OfficerReassignmentResponseDTO res = service.reassignOfficer(request("R1", "MVS_OFFICER", "o2"));
+		OfficerReassignmentResponseDTO res = service.reassignOfficer(request("R1", "MVS_OFFICER", "o2-name"));
 
 		assertEquals("R1", res.getRegId());
 		assertEquals(CommonConstants.REASSIGNED_STATUS, res.getStatus());
@@ -105,7 +105,7 @@ class ReassignOfficerTest {
 		app.setAssignedOfficerId("s1");
 		app.setAssignedOfficerRole("MVS_SUPERVISOR");
 		app.setStage(StageCode.ASSIGNED_TO_SUPERVISOR.getStage());
-		assertEquals("s2", service.reassignOfficer(request("R1", "MVS_SUPERVISOR", "s2")).getAssignedOfficerId());
+		assertEquals("s2", service.reassignOfficer(request("R1", "MVS_SUPERVISOR", "s2-name")).getAssignedOfficerId());
 
 		@SuppressWarnings("unchecked")
 		Map<String, List<OfficerDetailDTO>> officers = (Map<String, List<OfficerDetailDTO>>) ReflectionTestUtils.getField(service, "officerDetailMap");
@@ -113,123 +113,35 @@ class ReassignOfficerTest {
 		app.setAssignedOfficerId("l1");
 		app.setAssignedOfficerRole("MVS_LEGAL_OFFICER");
 		app.setStage(StageCode.ASSIGNED_TO_LEGAL_OFFICER.getStage());
-		OfficerReassignmentResponseDTO res = service.reassignOfficer(request("R1", "MVS_LEGAL_OFFICER", "l2"));
+		OfficerReassignmentResponseDTO res = service.reassignOfficer(request("R1", "MVS_LEGAL_OFFICER", "l2-name"));
 		assertEquals("l2", res.getAssignedOfficerId());
 		assertEquals(StageCode.ASSIGNED_TO_LEGAL_OFFICER.getStage(), res.getStage());
 	}
 
 	@Test
 	void successTrimsInput() {
-		assertEquals("o2", service.reassignOfficer(request(" R1 ", " MVS_OFFICER ", " o2 ")).getAssignedOfficerId());
-	}
-
-	// ---------- required failure messages ----------
-
-	@Test
-	void roleMismatch() {
-		assertError("MVS-050", "Reassignment failed. Please select an officer with the same role as the currently assigned officer.",
-				request("R1", "MVS_SUPERVISOR", "s1"));
+		assertEquals("o2", service.reassignOfficer(request(" R1 ", " MVS_OFFICER ", " o2-name ")).getAssignedOfficerId());
 	}
 
 	@Test
-	void officerInactiveInKeycloak() {
-		// "o9" is not in the enabled-officer map, i.e. disabled (or unknown) in Keycloak
-		assertError("MVS-048", "Reassignment failed. The selected officer's account is inactive.",
-				request("R1", "MVS_OFFICER", "o9"));
+	void successMatchesNameIgnoringCaseAndKeycloakSpacing() {
+		// Keycloak user with no last name is stored as "Jane " by fetchUsers
+		OfficerDetailDTO jane = officer("o3", "MVS_OFFICER");
+		jane.setUserName("Jane ");
+		officerMap().put("MVS_OFFICER", List.of(officer("o1", "MVS_OFFICER"), jane));
+		assertEquals("o3", service.reassignOfficer(request("R1", "MVS_OFFICER", "JANE")).getAssignedOfficerId());
 	}
 
 	@Test
-	void officerFromAnotherRoleTreatedAsNotAvailable() {
-		assertError("MVS-048", "Reassignment failed. The selected officer's account is inactive.",
-				request("R1", "MVS_OFFICER", "s1"));
+	void multipleOfficersWithSameName() {
+		OfficerDetailDTO twin = officer("o4", "MVS_OFFICER");
+		twin.setUserName("o2-name");
+		officerMap().put("MVS_OFFICER", List.of(officer("o1", "MVS_OFFICER"), officer("o2", "MVS_OFFICER"), twin));
+		assertError("MVS-054", "Reassignment failed. More than one officer found with the selected name.",
+				request("R1", "MVS_OFFICER", "o2-name"));
 	}
 
-	@Test
-	void applicationNotFound() {
-		when(appRepo.findById("UNKNOWN")).thenReturn(Optional.empty());
-		assertError("MVS-052", "Reassignment failed. Application was not found in MVS.",
-				request("UNKNOWN", "MVS_OFFICER", "o2"));
-	}
-
-	@Test
-	void applicationAlreadyProcessed() {
-		for (StageCode closed : new StageCode[] { StageCode.APPROVED, StageCode.REJECTED, StageCode.INTERVIEW_SCHEDULED }) {
-			app.setStage(closed.getStage());
-			assertError("MVS-045", "Reassignment failed. The application has already been processed.",
-					request("R1", "MVS_OFFICER", "o2"));
-		}
-	}
-
-	// ---------- other failures (existing messages) ----------
-
-	@Test
-	void missingInput() {
-		assertError("MVS-044", null, null);
-		assertError("MVS-044", "Missing input parameter: regId", request(" ", "MVS_OFFICER", "o2"));
-		assertError("MVS-044", "Missing input parameter: officerRole", request("R1", null, "o2"));
-		assertError("MVS-044", "Missing input parameter: officerUserId", request("R1", "MVS_OFFICER", ""));
-	}
-
-	@Test
-	void roleNotAllowedForReassignment() {
-		for (String role : new String[] { "MVS_DISTRICT_OFFICER", "MVS_EXECUTIVE_DIRECTOR",
-				"MVS_SENIOR_REGISTRATION_OFFICER", "MVS_INTERNATIONAL_OFFICER", "mvs_officer" }) {
-			assertError("MVS-051", null, request("R1", role, "o2"));
-		}
-		verify(appRepo, never()).findById(any());
-	}
-
-	@Test
-	void applicationNotAssigned() {
-		app.setAssignedOfficerId(null);
-		assertError("MVS-046", null, request("R1", "MVS_OFFICER", "o2"));
-	}
-
-	@Test
-	void noOfficersLoadedForRole() {
-		app.setAssignedOfficerRole("MVS_LEGAL_OFFICER");
-		app.setStage(StageCode.ASSIGNED_TO_LEGAL_OFFICER.getStage());
-		assertError("MVS-047", null, request("R1", "MVS_LEGAL_OFFICER", "l1"));
-	}
-
-	@Test
-	void alreadyAssignedToSameOfficer() {
-		assertError("MVS-049", null, request("R1", "MVS_OFFICER", "o1"));
-	}
-
-	// ---------- controller ----------
-
-	@Test
-	void controllerWrapsSuccess() {
-		ApplicationService mockService = mock(ApplicationService.class);
-		OfficerReassignmentResponseDTO dto = new OfficerReassignmentResponseDTO();
-		when(mockService.reassignOfficer(any())).thenReturn(dto);
-
-		ResponseWrapper<OfficerReassignmentResponseDTO> res = controller(mockService).reassignOfficer(wrap(request("R1", "MVS_OFFICER", "o2")));
-		assertSame(dto, res.getResponse());
-		assertEquals(CommonConstants.REASSIGN_OFFICER_ID, res.getId());
-	}
-
-	@Test
-	void controllerPassesBusinessErrorsThrough() {
-		ApplicationService mockService = mock(ApplicationService.class);
-		when(mockService.reassignOfficer(any())).thenThrow(new RequestException("MVS-045", "x"));
-
-		RequestException ex = assertThrows(RequestException.class,
-				() -> controller(mockService).reassignOfficer(wrap(request("R1", "MVS_OFFICER", "o2"))));
-		assertEquals("MVS-045", ex.getErrors().get(0).getErrorCode());
-	}
-
-	@Test
-	void controllerMapsUnexpectedError() {
-		ApplicationService mockService = mock(ApplicationService.class);
-		when(mockService.reassignOfficer(any())).thenThrow(new IllegalStateException("db down"));
-
-		RequestException ex = assertThrows(RequestException.class,
-				() -> controller(mockService).reassignOfficer(wrap(request("R1", "MVS_OFFICER", "o2"))));
-		assertEquals("MVS-053", ex.getErrors().get(0).getErrorCode());
-		assertEquals("Reassignment failed due to an unexpected error. Please try after sometime.", ex.getErrors().get(0).getMessage());
-	}
+	// ---------- get-config ----------
 
 	@Test
 	void configControllerWrapsResponseAndMapsUnexpectedError() {
@@ -245,6 +157,114 @@ class ReassignOfficerTest {
 		assertEquals("MVS-038", ex.getErrors().get(0).getErrorCode());
 	}
 
+	// ---------- required failure messages ----------
+
+	@Test
+	void roleMismatch() {
+		assertError("MVS-050", "Reassignment failed. Please select an officer with the same role as the currently assigned officer.",
+				request("R1", "MVS_SUPERVISOR", "s1-name"));
+	}
+
+	@Test
+	void officerInactiveInKeycloak() {
+		// "o9" is not in the enabled-officer map, i.e. disabled (or unknown) in Keycloak
+		assertError("MVS-048", "Reassignment failed. The selected officer's account is inactive.",
+				request("R1", "MVS_OFFICER", "o9-name"));
+	}
+
+	@Test
+	void officerFromAnotherRoleTreatedAsNotAvailable() {
+		assertError("MVS-048", "Reassignment failed. The selected officer's account is inactive.",
+				request("R1", "MVS_OFFICER", "s1-name"));
+	}
+
+	@Test
+	void applicationNotFound() {
+		when(appRepo.findById("UNKNOWN")).thenReturn(Optional.empty());
+		assertError("MVS-052", "Reassignment failed. Application was not found in MVS.",
+				request("UNKNOWN", "MVS_OFFICER", "o2-name"));
+	}
+
+	@Test
+	void applicationAlreadyProcessed() {
+		for (StageCode closed : new StageCode[] { StageCode.APPROVED, StageCode.REJECTED, StageCode.INTERVIEW_SCHEDULED }) {
+			app.setStage(closed.getStage());
+			assertError("MVS-045", "Reassignment failed. The application has already been processed.",
+					request("R1", "MVS_OFFICER", "o2-name"));
+		}
+	}
+
+	// ---------- other failures (existing messages) ----------
+
+	@Test
+	void missingInput() {
+		assertError("MVS-044", null, null);
+		assertError("MVS-044", "Missing input parameter: regId", request(" ", "MVS_OFFICER", "o2-name"));
+		assertError("MVS-044", "Missing input parameter: officerRole", request("R1", null, "o2-name"));
+		assertError("MVS-044", "Missing input parameter: officerName", request("R1", "MVS_OFFICER", ""));
+	}
+
+	@Test
+	void roleNotAllowedForReassignment() {
+		for (String role : new String[] { "MVS_DISTRICT_OFFICER", "MVS_EXECUTIVE_DIRECTOR",
+				"MVS_SENIOR_REGISTRATION_OFFICER", "MVS_INTERNATIONAL_OFFICER", "mvs_officer" }) {
+			assertError("MVS-051", null, request("R1", role, "o2"));
+		}
+		verify(appRepo, never()).findById(any());
+	}
+
+	@Test
+	void applicationNotAssigned() {
+		app.setAssignedOfficerId(null);
+		assertError("MVS-046", null, request("R1", "MVS_OFFICER", "o2-name"));
+	}
+
+	@Test
+	void noOfficersLoadedForRole() {
+		app.setAssignedOfficerRole("MVS_LEGAL_OFFICER");
+		app.setStage(StageCode.ASSIGNED_TO_LEGAL_OFFICER.getStage());
+		assertError("MVS-047", null, request("R1", "MVS_LEGAL_OFFICER", "l1-name"));
+	}
+
+	@Test
+	void alreadyAssignedToSameOfficer() {
+		assertError("MVS-049", null, request("R1", "MVS_OFFICER", "o1-name"));
+	}
+
+	// ---------- controller ----------
+
+	@Test
+	void controllerWrapsSuccess() {
+		ApplicationService mockService = mock(ApplicationService.class);
+		OfficerReassignmentResponseDTO dto = new OfficerReassignmentResponseDTO();
+		when(mockService.reassignOfficer(any())).thenReturn(dto);
+
+		ResponseWrapper<OfficerReassignmentResponseDTO> res = controller(mockService).reassignOfficer(wrap(request("R1", "MVS_OFFICER", "o2-name")));
+		assertSame(dto, res.getResponse());
+		assertEquals(CommonConstants.REASSIGN_OFFICER_ID, res.getId());
+	}
+
+	@Test
+	void controllerPassesBusinessErrorsThrough() {
+		ApplicationService mockService = mock(ApplicationService.class);
+		when(mockService.reassignOfficer(any())).thenThrow(new RequestException("MVS-045", "x"));
+
+		RequestException ex = assertThrows(RequestException.class,
+				() -> controller(mockService).reassignOfficer(wrap(request("R1", "MVS_OFFICER", "o2-name"))));
+		assertEquals("MVS-045", ex.getErrors().get(0).getErrorCode());
+	}
+
+	@Test
+	void controllerMapsUnexpectedError() {
+		ApplicationService mockService = mock(ApplicationService.class);
+		when(mockService.reassignOfficer(any())).thenThrow(new IllegalStateException("db down"));
+
+		RequestException ex = assertThrows(RequestException.class,
+				() -> controller(mockService).reassignOfficer(wrap(request("R1", "MVS_OFFICER", "o2-name"))));
+		assertEquals("MVS-053", ex.getErrors().get(0).getErrorCode());
+		assertEquals("Reassignment failed due to an unexpected error. Please try after sometime.", ex.getErrors().get(0).getMessage());
+	}
+
 	// ---------- helpers ----------
 
 	private void assertError(String code, String message, OfficerReassignmentRequestDTO req) {
@@ -255,6 +275,11 @@ class ReassignOfficerTest {
 		}
 		verify(appRepo, never()).save(any());
 		verify(historyRepo, never()).save(any());
+	}
+
+	@SuppressWarnings("unchecked")
+	private Map<String, List<OfficerDetailDTO>> officerMap() {
+		return (Map<String, List<OfficerDetailDTO>>) ReflectionTestUtils.getField(service, "officerDetailMap");
 	}
 
 	private static ApplicationController controller(ApplicationService mockService) {
@@ -269,11 +294,11 @@ class ReassignOfficerTest {
 		return wrapper;
 	}
 
-	private static OfficerReassignmentRequestDTO request(String regId, String role, String userId) {
+	private static OfficerReassignmentRequestDTO request(String regId, String role, String name) {
 		OfficerReassignmentRequestDTO r = new OfficerReassignmentRequestDTO();
 		r.setRegId(regId);
 		r.setOfficerRole(role);
-		r.setOfficerUserId(userId);
+		r.setOfficerName(name);
 		return r;
 	}
 
