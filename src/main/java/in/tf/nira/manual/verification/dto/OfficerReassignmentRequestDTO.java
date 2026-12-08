@@ -6,5 +6,5 @@ import lombok.Data;
 public class OfficerReassignmentRequestDTO {
 	private String regId;
 	private String officerRole;
-	private String officerUserId;
+	private String officerName;
 }

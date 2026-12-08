@@ -59,7 +59,8 @@ public enum ErrorCode {
 	OFFICER_ROLE_MISMATCH("MVS-050", "Reassignment failed. Please select an officer with the same role as the currently assigned officer."),
 	REASSIGNMENT_NOT_ALLOWED_FOR_ROLE("MVS-051", "Reassignment is not allowed for role %s"),
 	REASSIGN_APPLICATION_NOT_FOUND("MVS-052", "Reassignment failed. Application was not found in MVS."),
-	REASSIGNMENT_UNEXPECTED_ERROR("MVS-053", "Reassignment failed due to an unexpected error. Please try after sometime.");
+	REASSIGNMENT_UNEXPECTED_ERROR("MVS-053", "Reassignment failed due to an unexpected error. Please try after sometime."),
+	MULTIPLE_OFFICERS_WITH_NAME("MVS-054", "Reassignment failed. More than one officer found with the selected name.");
 	/**
 	 * The error code.
 	 */

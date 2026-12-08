@@ -2518,8 +2518,8 @@ public class ApplicationServiceImpl implements ApplicationService {
 		}
 		String regId = requireValue(request.getRegId(), "regId");
 		String officerRole = requireValue(request.getOfficerRole(), "officerRole");
-		String officerUserId = requireValue(request.getOfficerUserId(), "officerUserId");
-		logger.info("Reassignment requested for application {} to officer {} with role {}", regId, officerUserId, officerRole);
+		String officerName = requireValue(request.getOfficerName(), "officerName");
+		logger.info("Reassignment requested for application {} to officer {} with role {}", regId, officerName, officerRole);
 
 		if (!REASSIGNABLE_ROLES.contains(officerRole)) {
 			logger.error("Reassignment failed, role {} is not allowed for reassignment", officerRole);
@@ -2555,28 +2555,36 @@ public class ApplicationServiceImpl implements ApplicationService {
 					ErrorCode.OFFICER_ROLE_MISMATCH.getErrorMessage());
 		}
 
-		// 3. officer role and user id must be present in the officer map
+		// 3. officer role and name must be present in the officer map
 		List<OfficerDetailDTO> roleOfficers = officerDetailMap.get(officerRole);
 		if (roleOfficers == null || roleOfficers.isEmpty()) {
 			logger.error("Reassignment failed, no officers available for role {}", officerRole);
 			throw new RequestException(ErrorCode.INVALID_OFFICER_ROLE.getErrorCode(),
 					String.format(ErrorCode.INVALID_OFFICER_ROLE.getErrorMessage(), officerRole));
 		}
-		OfficerDetailDTO newOfficer = roleOfficers.stream()
-				.filter(officer -> officerUserId.equals(officer.getUserId()))
-				.findFirst()
-				.orElseThrow(() -> {
-					// officer map holds only enabled Keycloak users (enabled=true), so a missing officer is treated as inactive
-					logger.error("Reassignment failed, officer {} inactive or not found for role {}", officerUserId, officerRole);
-					return new RequestException(ErrorCode.OFFICER_NOT_FOUND_FOR_ROLE.getErrorCode(),
-							ErrorCode.OFFICER_NOT_FOUND_FOR_ROLE.getErrorMessage());
-				});
+		// officer name is Keycloak "firstName lastName"; trimmed because a missing first/last name leaves a space
+		List<OfficerDetailDTO> matchedOfficers = roleOfficers.stream()
+				.filter(officer -> officer.getUserName() != null && officerName.equalsIgnoreCase(officer.getUserName().trim()))
+				.collect(Collectors.toList());
+		if (matchedOfficers.isEmpty()) {
+			// officer map holds only enabled Keycloak users (enabled=true), so a missing officer is treated as inactive
+			logger.error("Reassignment failed, officer {} inactive or not found for role {}", officerName, officerRole);
+			throw new RequestException(ErrorCode.OFFICER_NOT_FOUND_FOR_ROLE.getErrorCode(),
+					ErrorCode.OFFICER_NOT_FOUND_FOR_ROLE.getErrorMessage());
+		}
+		if (matchedOfficers.size() > 1) {
+			logger.error("Reassignment failed, {} officers named {} for role {}: {}", matchedOfficers.size(), officerName, officerRole,
+					matchedOfficers.stream().map(OfficerDetailDTO::getUserId).collect(Collectors.toList()));
+			throw new RequestException(ErrorCode.MULTIPLE_OFFICERS_WITH_NAME.getErrorCode(),
+					ErrorCode.MULTIPLE_OFFICERS_WITH_NAME.getErrorMessage());
+		}
+		OfficerDetailDTO newOfficer = matchedOfficers.get(0);
 
 		// 4. application must not already be with this officer
-		if (officerUserId.equals(application.getAssignedOfficerId())) {
-			logger.error("Reassignment failed, application {} already assigned to officer {}", regId, officerUserId);
+		if (newOfficer.getUserId().equals(application.getAssignedOfficerId())) {
+			logger.error("Reassignment failed, application {} already assigned to officer {}", regId, newOfficer.getUserId());
 			throw new RequestException(ErrorCode.APPLICATION_ALREADY_ASSIGNED_TO_OFFICER.getErrorCode(),
-					String.format(ErrorCode.APPLICATION_ALREADY_ASSIGNED_TO_OFFICER.getErrorMessage(), regId, officerUserId, officerRole));
+					String.format(ErrorCode.APPLICATION_ALREADY_ASSIGNED_TO_OFFICER.getErrorMessage(), regId, newOfficer.getUserName().trim(), officerRole));
 		}
 
 		// 5. reassign within the same role (stage unchanged), keeping the previous assignment in history
