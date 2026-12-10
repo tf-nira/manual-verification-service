@@ -2645,7 +2645,16 @@ public class ApplicationServiceImpl implements ApplicationService {
 		ConfigResponseDTO response = new ConfigResponseDTO();
 		response.setAgeGroupRanges(getAgeGroupRanges());
 		response.setDistrictList(getAllDistrictNames());
+		response.setOfficerList(UserDetailUtil.hasRole(CommonConstants.MVS_ADMIN) ? getReassignableOfficers() : null);
 		return response;
+	}
+
+	private Map<String, List<OfficerDetailDTO>> getReassignableOfficers() {
+		Map<String, List<OfficerDetailDTO>> officerList = new HashMap<>();
+		for (String role : REASSIGNABLE_ROLES) {
+			officerList.put(role, officerDetailMap.getOrDefault(role, Collections.emptyList()));
+		}
+		return officerList;
 	}
 
 	public List<AgeGroupRangeDTO> getAgeGroupRanges() {
