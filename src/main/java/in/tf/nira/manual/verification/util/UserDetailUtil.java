@@ -4,12 +4,19 @@ import java.util.Objects;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import in.tf.nira.manual.verification.dto.AuthUserDetails;
 
 public class UserDetailUtil {
 	private static final Logger logger = LoggerFactory.getLogger(UserDetailUtil.class);
+
+	public static boolean hasRole(String role) {
+		Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+		return authentication != null && authentication.getAuthorities() != null
+				&& authentication.getAuthorities().stream().anyMatch(a -> ("ROLE_" + role).equals(a.getAuthority()));
+	}
 	/**
 	 * 
 	 * @return

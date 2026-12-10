@@ -140,6 +140,58 @@ class ReassignOfficerTest {
 				request("R1", "MVS_OFFICER", "o2-name"));
 	}
 
+	// ---------- get-config officer list ----------
+
+	@Test
+	void configOfficerListHasOnlyReassignableRolesWithFullDetails() {
+		OfficerDetailDTO jane = officer("o3", "MVS_OFFICER");
+		jane.setUserName("Jane ");
+		jane.setEmail("jane@example.com");
+		jane.setAttributes(Map.of("district", "Kampala"));
+		officerMap().put("MVS_OFFICER", List.of(jane));
+		officerMap().put("MVS_DISTRICT_OFFICER", List.of(officer("d1", "MVS_DISTRICT_OFFICER")));
+
+		Map<String, List<OfficerDetailDTO>> list = ReflectionTestUtils.invokeMethod(service, "getReassignableOfficers");
+
+		assertEquals(java.util.Set.of("MVS_OFFICER", "MVS_SUPERVISOR", "MVS_LEGAL_OFFICER"), list.keySet());
+		OfficerDetailDTO sent = list.get("MVS_OFFICER").get(0);
+		assertEquals("o3", sent.getUserId());
+		assertEquals("Jane ", sent.getUserName());
+		assertEquals("MVS_OFFICER", sent.getUserRole());
+		assertEquals("jane@example.com", sent.getEmail());
+		assertEquals(Map.of("district", "Kampala"), sent.getAttributes());
+		assertEquals(2, list.get("MVS_SUPERVISOR").size());
+		assertEquals(0, list.get("MVS_LEGAL_OFFICER").size());
+	}
+
+	@Test
+	void configOfficerListOnlyForMvsAdmin() {
+		ReflectionTestUtils.setField(service, "ageGroupRanges", new HashMap<String, String>());
+		ReflectionTestUtils.setField(service, "districtOfficeRepository",
+				mock(in.tf.nira.manual.verification.repository.DistrictOfficeRepository.class));
+		try {
+			loginWithRoles("MVS_ADMIN");
+			assertEquals(2, service.getApplicationConfig().getOfficerList().get("MVS_SUPERVISOR").size());
+
+			loginWithRoles("MVS_OFFICER", "MVS_SUPERVISOR");
+			assertEquals(null, service.getApplicationConfig().getOfficerList());
+
+			org.springframework.security.core.context.SecurityContextHolder.clearContext();
+			assertEquals(null, service.getApplicationConfig().getOfficerList());
+		} finally {
+			org.springframework.security.core.context.SecurityContextHolder.clearContext();
+		}
+	}
+
+	private static void loginWithRoles(String... roles) {
+		List<org.springframework.security.core.authority.SimpleGrantedAuthority> authorities = new java.util.ArrayList<>();
+		for (String role : roles) {
+			authorities.add(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_" + role));
+		}
+		org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(
+				new org.springframework.security.authentication.UsernamePasswordAuthenticationToken("user", null, authorities));
+	}
+
 	// ---------- required failure messages ----------
 
 	@Test
