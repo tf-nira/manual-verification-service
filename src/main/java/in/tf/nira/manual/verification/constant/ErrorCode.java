@@ -49,7 +49,18 @@ public enum ErrorCode {
     REGION_LOOKUP_ERROR("MVS-ERR-303", "Error occurred while looking up region for country"),
 	INVALID_REQUEST("MVS-ERR-303","District name cannot be null or empty"),
 	DATA_NOT_FOUND("MVS-ERR-304","District office not found for the given district"),
-	USER_NOT_AUTHORIZED("MVS-ERR-305","User unauthorized to take the action");
+	USER_NOT_AUTHORIZED("MVS-ERR-305","User unauthorized to take the action"),
+	MISSING_INPUT_PARAMETER("MVS-044", "Missing input parameter: %s"),
+	APPLICATION_ALREADY_PROCESSED("MVS-045", "Reassignment failed. The application has already been processed."),
+	APPLICATION_NOT_ASSIGNED("MVS-046", "Reassignment failed. Application %s is not assigned to any officer"),
+	INVALID_OFFICER_ROLE("MVS-047", "Reassignment failed. Officer role %s is not available"),
+	OFFICER_NOT_FOUND_FOR_ROLE("MVS-048", "Reassignment failed. The selected officer's account is inactive."),
+	APPLICATION_ALREADY_ASSIGNED_TO_OFFICER("MVS-049", "Application %s is already assigned to officer %s with role %s"),
+	OFFICER_ROLE_MISMATCH("MVS-050", "Reassignment failed. Please select an officer with the same role as the currently assigned officer."),
+	REASSIGNMENT_NOT_ALLOWED_FOR_ROLE("MVS-051", "Reassignment is not allowed for role %s"),
+	REASSIGN_APPLICATION_NOT_FOUND("MVS-052", "Reassignment failed. Application was not found in MVS."),
+	REASSIGNMENT_UNEXPECTED_ERROR("MVS-053", "Reassignment failed due to an unexpected error. Please try after sometime."),
+	MULTIPLE_OFFICERS_WITH_NAME("MVS-054", "Reassignment failed. More than one officer found with the selected name.");
 	/**
 	 * The error code.
 	 */

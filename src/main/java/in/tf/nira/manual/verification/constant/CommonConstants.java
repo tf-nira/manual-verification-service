@@ -9,6 +9,7 @@ public class CommonConstants {
 	public static final String MVS_EXECUTIVE_DIRECTOR = "MVS_EXECUTIVE_DIRECTOR";
 	public static final String MVS_SENIOR_REGISTRATION_OFFICER = "MVS_SENIOR_REGISTRATION_OFFICER";
 	public static final String MVS_INTERNATIONAL_OFFICER = "MVS_INTERNATIONAL_OFFICER";
+	public static final String MVS_ADMIN = "MVS_ADMIN";
 	
 	//status
 	public static final String APPROVE_STATUS = "APPROVE";
@@ -27,6 +28,9 @@ public class CommonConstants {
 	public static final String UPDATE_APP_ID = "tf.nira.app.update";
 	public static final String SCHEDULE_APP_ID = "tf.nira.app.schedule";
 	public static final String UPLOAD_APP_ID = "tf.nira.app.upload";
+	public static final String REASSIGN_OFFICER_ID = "tf.nira.app.reassign.officer";
+	public static final String REASSIGNED_STATUS = "REASSIGNED";
+	public static final String REASSIGNED_MESSAGE = "Application reassigned successfully.";
 	public static final String GET_NIN_DEMOGRAPHIC = "tf.nira.app.get.demographic";
 	public static final String GET_DISTRICT_OFFICE_ID = "manual.verification.get.district.office";
 	public static final String GET_MATCHED_ID_DEMOGRAPHICS = "tf.nira.app.matchedId.demographic";
