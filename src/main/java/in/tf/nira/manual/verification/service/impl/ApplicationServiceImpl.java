@@ -20,6 +20,7 @@ import java.time.LocalDate;
 import javax.annotation.PostConstruct;
 import javax.imageio.ImageIO;
 import in.tf.nira.manual.verification.dto.*;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.io.IOUtils;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -100,6 +101,8 @@ public class ApplicationServiceImpl implements ApplicationService {
     private static final String RESPONSE = "response";
     private static final String SCHEMA_JSON = "schemaJson";
     private static final String SYSTEM = "System";
+    private static final Set<String> REASSIGNABLE_ROLES = Set.of(CommonConstants.MVS_OFFICER_ROLE,
+    		CommonConstants.MVS_SUPERVISOR_ROLE, CommonConstants.MVS_LEGAL_OFFICER_ROLE);
     private static final String ENCODING = "UTF-8";
     
 	@Value("${manual.verification.user.details.url}")
@@ -2642,7 +2645,16 @@ public class ApplicationServiceImpl implements ApplicationService {
 		ConfigResponseDTO response = new ConfigResponseDTO();
 		response.setAgeGroupRanges(getAgeGroupRanges());
 		response.setDistrictList(getAllDistrictNames());
+		response.setOfficerList(UserDetailUtil.hasRole(CommonConstants.MVS_ADMIN) ? getReassignableOfficers() : null);
 		return response;
+	}
+
+	private Map<String, List<OfficerDetailDTO>> getReassignableOfficers() {
+		Map<String, List<OfficerDetailDTO>> officerList = new HashMap<>();
+		for (String role : REASSIGNABLE_ROLES) {
+			officerList.put(role, officerDetailMap.getOrDefault(role, Collections.emptyList()));
+		}
+		return officerList;
 	}
 
 	public List<AgeGroupRangeDTO> getAgeGroupRanges() {
@@ -2745,6 +2757,120 @@ public class ApplicationServiceImpl implements ApplicationService {
                     application, record.getAssignedOfficerId());
 		}
 		return response;
+	}
+
+	@Override
+	@Transactional
+	public OfficerReassignmentResponseDTO reassignOfficer(OfficerReassignmentRequestDTO request) {
+		if (request == null) {
+			throw new RequestException(ErrorCode.MISSING_INPUT_PARAMETER.getErrorCode(),
+					String.format(ErrorCode.MISSING_INPUT_PARAMETER.getErrorMessage(), "request"));
+		}
+		String regId = requireValue(request.getRegId(), "regId");
+		String officerRole = requireValue(request.getOfficerRole(), "officerRole");
+		String officerName = requireValue(request.getOfficerName(), "officerName");
+		logger.info("Reassignment requested for application {} to officer {} with role {}", regId, officerName, officerRole);
+
+		if (!REASSIGNABLE_ROLES.contains(officerRole)) {
+			logger.error("Reassignment failed, role {} is not allowed for reassignment", officerRole);
+			throw new RequestException(ErrorCode.REASSIGNMENT_NOT_ALLOWED_FOR_ROLE.getErrorCode(),
+					String.format(ErrorCode.REASSIGNMENT_NOT_ALLOWED_FOR_ROLE.getErrorMessage(), officerRole));
+		}
+
+		// 1. application must exist and be in an assigned (open) stage
+		MVSApplication application = mVSApplicationRepo.findById(regId).orElseThrow(() -> {
+			logger.error("Reassignment failed, application {} not found", regId);
+			return new RequestException(ErrorCode.REASSIGN_APPLICATION_NOT_FOUND.getErrorCode(),
+					ErrorCode.REASSIGN_APPLICATION_NOT_FOUND.getErrorMessage());
+		});
+
+		String stage = application.getStage();
+		if (StageCode.APPROVED.getStage().equalsIgnoreCase(stage) || StageCode.REJECTED.getStage().equalsIgnoreCase(stage)
+				|| StageCode.INTERVIEW_SCHEDULED.getStage().equalsIgnoreCase(stage)) {
+			logger.error("Reassignment failed, application {} is already {}", regId, stage);
+			throw new RequestException(ErrorCode.APPLICATION_ALREADY_PROCESSED.getErrorCode(),
+					ErrorCode.APPLICATION_ALREADY_PROCESSED.getErrorMessage());
+		}
+		if (StringUtils.isBlank(application.getAssignedOfficerId()) || StringUtils.isBlank(application.getAssignedOfficerRole())) {
+			logger.error("Reassignment failed, application {} is not assigned to any officer", regId);
+			throw new RequestException(ErrorCode.APPLICATION_NOT_ASSIGNED.getErrorCode(),
+					String.format(ErrorCode.APPLICATION_NOT_ASSIGNED.getErrorMessage(), regId));
+		}
+
+		// 2. reassignment stays within the application's current role
+		if (!officerRole.equals(application.getAssignedOfficerRole())) {
+			logger.error("Reassignment failed, application {} is at role {}, requested role {}", regId,
+					application.getAssignedOfficerRole(), officerRole);
+			throw new RequestException(ErrorCode.OFFICER_ROLE_MISMATCH.getErrorCode(),
+					ErrorCode.OFFICER_ROLE_MISMATCH.getErrorMessage());
+		}
+
+		// 3. officer role and name must be present in the officer map
+		List<OfficerDetailDTO> roleOfficers = officerDetailMap.get(officerRole);
+		if (roleOfficers == null || roleOfficers.isEmpty()) {
+			logger.error("Reassignment failed, no officers available for role {}", officerRole);
+			throw new RequestException(ErrorCode.INVALID_OFFICER_ROLE.getErrorCode(),
+					String.format(ErrorCode.INVALID_OFFICER_ROLE.getErrorMessage(), officerRole));
+		}
+		// officer name is Keycloak "firstName lastName"; trimmed because a missing first/last name leaves a space
+		List<OfficerDetailDTO> matchedOfficers = roleOfficers.stream()
+				.filter(officer -> officer.getUserName() != null && officerName.equalsIgnoreCase(officer.getUserName().trim()))
+				.collect(Collectors.toList());
+		if (matchedOfficers.isEmpty()) {
+			// officer map holds only enabled Keycloak users (enabled=true), so a missing officer is treated as inactive
+			logger.error("Reassignment failed, officer {} inactive or not found for role {}", officerName, officerRole);
+			throw new RequestException(ErrorCode.OFFICER_NOT_FOUND_FOR_ROLE.getErrorCode(),
+					ErrorCode.OFFICER_NOT_FOUND_FOR_ROLE.getErrorMessage());
+		}
+		if (matchedOfficers.size() > 1) {
+			logger.error("Reassignment failed, {} officers named {} for role {}: {}", matchedOfficers.size(), officerName, officerRole,
+					matchedOfficers.stream().map(OfficerDetailDTO::getUserId).collect(Collectors.toList()));
+			throw new RequestException(ErrorCode.MULTIPLE_OFFICERS_WITH_NAME.getErrorCode(),
+					ErrorCode.MULTIPLE_OFFICERS_WITH_NAME.getErrorMessage());
+		}
+		OfficerDetailDTO newOfficer = matchedOfficers.get(0);
+
+		// 4. application must not already be with this officer
+		if (newOfficer.getUserId().equals(application.getAssignedOfficerId())) {
+			logger.error("Reassignment failed, application {} already assigned to officer {}", regId, newOfficer.getUserId());
+			throw new RequestException(ErrorCode.APPLICATION_ALREADY_ASSIGNED_TO_OFFICER.getErrorCode(),
+					String.format(ErrorCode.APPLICATION_ALREADY_ASSIGNED_TO_OFFICER.getErrorMessage(), regId, newOfficer.getUserName().trim(), officerRole));
+		}
+
+		// 5. reassign within the same role (stage unchanged), keeping the previous assignment in history
+		String previousOfficerId = application.getAssignedOfficerId();
+		MVSApplicationHistory appHistory = getAppHistoryEntity(application);
+
+		application.setAssignedOfficerId(newOfficer.getUserId());
+		application.setAssignedOfficerName(newOfficer.getUserName());
+		String updatedBy = UserDetailUtil.getLoggedInUserId();
+		application.setUpdatedBy(updatedBy != null ? updatedBy : SYSTEM);
+		application.setUpdatedTimes(LocalDateTime.now());
+		application.setAssignedDate(LocalDateTime.now());
+
+		mVSApplicationHistoryRepo.save(appHistory);
+		mVSApplicationRepo.save(application);
+		logger.info("Application {} reassigned from officer {} to officer {} for role {}", regId,
+				previousOfficerId, newOfficer.getUserId(), officerRole);
+
+		OfficerReassignmentResponseDTO response = new OfficerReassignmentResponseDTO();
+		response.setRegId(regId);
+		response.setStatus(CommonConstants.REASSIGNED_STATUS);
+		response.setMessage(CommonConstants.REASSIGNED_MESSAGE);
+		response.setStage(application.getStage());
+		response.setOfficerRole(officerRole);
+		response.setPreviousOfficerId(previousOfficerId);
+		response.setAssignedOfficerId(newOfficer.getUserId());
+		response.setAssignedOfficerName(newOfficer.getUserName());
+		return response;
+	}
+
+	private String requireValue(String value, String fieldName) {
+		if (StringUtils.isBlank(value)) {
+			throw new RequestException(ErrorCode.MISSING_INPUT_PARAMETER.getErrorCode(),
+					String.format(ErrorCode.MISSING_INPUT_PARAMETER.getErrorMessage(), fieldName));
+		}
+		return value.trim();
 	}
 	
 }
